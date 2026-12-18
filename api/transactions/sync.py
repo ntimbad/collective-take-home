@@ -32,9 +32,24 @@ def to_model(row: dict) -> Transaction:
     )
 
 
+def confirm_missing(unique: dict, candidate_ids) -> list[str]:
+    """The offset cursor can skip a row if the list shifts mid-crawl, so check each unseen row
+    with the vendor before deleting it.
+    404 -> really deleted. 200 -> skipped by the crawl: keep it and refresh it in `unique`.
+    Any other error -> unsure: keep it."""
+    gone = []
+    for txn_id in candidate_ids:
+        try:
+            unique[txn_id] = vendor.get(txn_id)
+        except vendor.VendorError as e:
+            if e.not_found:
+                gone.append(txn_id)
+    return gone
+
+
 def sync_transactions() -> dict:
-    """Full crawl, upsert, then delete unseen rows. The crawl finishes before the DB is touched,
-    so a failed or partial crawl changes nothing."""
+    """Full crawl, confirm unseen rows, then upsert and delete in one DB transaction.
+    All vendor calls happen before the DB is touched, so a failed crawl changes nothing."""
     try:
         rows = vendor.list_all()
     except vendor.VendorError:
@@ -42,12 +57,15 @@ def sync_transactions() -> dict:
         raise
 
     unique = {r["id"]: r for r in rows}  # dedupe: offset cursor can repeat rows
+    candidates = list(Transaction.objects.exclude(id__in=unique.keys()).values_list("id", flat=True))
+    gone = confirm_missing(unique, candidates)
+
     models = [to_model(r) for r in unique.values()]
     with transaction.atomic():
         Transaction.objects.bulk_create(
             models, update_conflicts=True, unique_fields=["id"], update_fields=FIELDS + ["synced_at"]
         )
-        deleted, _ = Transaction.objects.exclude(id__in=unique.keys()).delete()
+        deleted, _ = Transaction.objects.filter(id__in=gone).delete()
         SyncState.objects.update_or_create(
             id=1, defaults={"last_synced_at": timezone.now(), "last_attempt_ok": True}
         )

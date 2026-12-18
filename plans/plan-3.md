@@ -1,74 +1,51 @@
-# Plan 3: Recategorize (requirement 3)
+# Plan 3: Recategorize
 
-## Goals (for the implementing AI)
-**Depends on:** plan-0 (needs `vendor.update` and the category list). UI part needs plan-1.
+## Goal
+A member changes a transaction's category in one click. The change is saved to Ledgerly and shows up everywhere: the list, the summary and the review inbox.
 
-**Deliver:**
-- `PATCH /api/transactions/<id>` in `api/transactions/views.py`; logic in `api/transactions/recategorize.py` (view stays thin).
-- React: inline category `<select>` in the transactions table with optimistic update, rollback and error toast; shared hook `useRecategorize` reused by the review inbox (plan-4).
+## Depends on
+Plan 0 (`vendor.update` and the category list). The UI part needs plan 1.
 
-**Acceptance:**
-- `PATCH /api/transactions/txn_000004 {"category":"travel"}` -> 200 with the updated row; `curl localhost:8080/v1/transactions/txn_000004` shows `category: "travel"`; the local table matches the vendor's `updated_at`.
-- `{"category":"nonsense"}` -> 400, vendor not called (assert in test with a fake vendor).
-- `{"category": null}` -> 200, category becomes null in vendor and locally.
-- Same category as current -> 200, vendor not called.
-- Unknown id -> 404. Vendor error/timeout -> 502 with the vendor-style error shape, local row unchanged.
-- Vendor 404 (deleted upstream) -> local row removed, response 404.
-- The request to the vendor body is exactly `{"category": ...}` (nothing else).
-- After a successful change in the UI, the list row, the summary and the review inbox all reflect it without a manual reload.
+## Assumptions
+| Assumption | Source | What we do |
+|---|---|---|
+| `PUT` accepts only `category` and/or `description`. Anything else returns 422. | contract | Send exactly `{"category": ...}`. |
+| Ledgerly accepts any category string | vendor code | Validate against our list ourselves. `null` is allowed and un-categorizes the row. |
+| Ledgerly is the source of truth | our choice | Write to the vendor first, then update the local row **from the vendor's response**. Never store something the vendor didn't confirm. |
+| `PUT` has no version check | vendor code | The last write wins. We refetch after every change so the UI shows what Ledgerly actually stored. |
 
-**Constraints:** write to the vendor first, local DB second; never write local state the vendor did not confirm.
+## Design
 
-**Out of scope:** editing `description`, bulk recategorize, undo (note as next step).
+**`PATCH /api/transactions/<id>`** with body `{category: string | null}`. The logic lives in `recategorize.py` and the view stays thin.
 
-**Verify with:** backend tests with a fake vendor; manual UI check including stopping the vendor container mid-edit.
+| Situation | Response |
+|---|---|
+| Category not in our list | 400. The vendor isn't called. |
+| Id not in our table | 404. |
+| Same category as now | 200. The vendor isn't called. |
+| Vendor succeeds | Overwrite the local row with the vendor's response and return 200 with that row. |
+| Vendor returns 404 (deleted upstream) | Delete the local row and return 404. |
+| Vendor timeout or error | Return 502 with the error shape. The local row is unchanged. |
 
+**"Shows up everywhere":** the list and the summary both read the same local table, so updating one row updates both. After a successful change, the UI also refetches the summary and the review inbox.
 
-## Decisions (explicit, do not revisit without a reason)
-| # | Decision | Why | Rejected alternative |
-|---|----------|-----|----------------------|
-| 3.1 | `PATCH /api/transactions/<id>` with body `{category}` | Partial update of one field | PUT of whole row |
-| 3.2 | Validate against the fixed list ourselves; `null` allowed | Vendor accepts any string, even empty | Rely on the vendor to validate |
-| 3.3 | Write-through: vendor first, local DB second, only from the vendor's response | Never store state the vendor did not confirm | Write local first, sync later |
-| 3.4 | Vendor body is exactly `{"category": ...}` | Any other field gives a vendor 422 | Send the full row |
-| 3.5 | Same category as current -> 200, no vendor call | Avoids pointless writes | Always call vendor |
-| 3.6 | Vendor failure (timeout/5xx) -> 502 with vendor-style error, local row unchanged | Truthful state | 500 / partial local write |
-| 3.7 | Vendor 404 -> delete local row, respond 404 | Row was deleted upstream | Keep stale row |
-| 3.8 | Unknown local id -> 404 | Standard | Create it |
-| 3.9 | Optimistic UI with rollback + toast; control disabled while in flight | Feels instant, still correct | Wait for the server before updating |
-| 3.10 | After success, refetch list, summary and review inbox | "Shows up everywhere" | Rely on a manual reload |
-| 3.11 | Last write wins; no optimistic concurrency | Vendor has no ETag/version. Documented in NOTES.md | Invent our own versioning |
-| 3.12 | Only `category` editable; description, bulk edit and undo are out of scope | Time box | Build them |
-
-## Requirement
-A member can change a transaction's category. It is saved to Ledgerly and shows up everywhere.
-
-## API: `PATCH /api/transactions/<id>`
-Body: `{category: string | null}`.
-1. Validate against the fixed category list (vendor accepts anything, so we must). `null` allowed to un-categorize.
-2. 404 if the id is not in our table.
-3. `PUT /v1/transactions/<id>` with ONLY `{category}` (any other field -> vendor 422).
-4. On success, overwrite our local row with the vendor's response (vendor is source of truth), return it.
-5. On vendor failure (timeout, 5xx, 404 because it was deleted): do not change local row; return a clear error. If 404, drop the local row.
-- No-op when category is unchanged (skip the vendor call).
-
-## "Shows up everywhere"
-- Because list and summary both read the same local table, updating that row updates both.
-- UI refetches the summary and the review inbox after a successful change.
-- Vendor-side changes arrive on next sync; local row's `updated_at` comes from the vendor response.
-
-## UI
-- Inline category dropdown on each row (and in the review inbox).
-- Optimistic update; roll back with a toast on failure.
-- Disable the control while the request is in flight.
-- Keyboard accessible (native select is fine).
+**UI:** an inline native `<select>` on each row. The change shows immediately, rolls back with a toast if it fails, and the control is disabled while the request is in flight. A shared `useRecategorize` hook is reused by the review inbox (plan 4).
 
 ## Edge cases
-- Two tabs edit the same row: last write wins at the vendor; the next refetch shows the truth. Mention in notes; vendor has no ETag/version check so we cannot do optimistic concurrency.
-- Pending rows can still be recategorized; the category may carry over when it posts (same id), but the vendor may change it. Sync reconciles.
-- Vendor restart resets its state to seed: next sync overwrites local edits. Note this.
+| Case | Handling |
+|---|---|
+| Two tabs edit the same row | The last write wins at the vendor, and the next refetch shows the result. |
+| Recategorizing a pending row | Allowed. When it posts under the same `id`, the next sync picks up whatever the vendor has. |
+| Vendor down mid-edit | 502, the UI rolls back, and a toast explains what happened. |
+
+## Out of scope
+Editing `description`, bulk recategorize, undo.
 
 ## Done when
-- Change category -> vendor GET shows it, list shows it, summary reflects it.
-- Vendor down -> error shown, row unchanged.
-- Tests: valid change, invalid category (400), unchanged no-op, vendor failure leaves local unchanged, only `category` sent to vendor.
+- `PATCH /api/transactions/txn_000004 {"category":"travel"}` returns 200. `curl localhost:8080/v1/transactions/txn_000004` shows `travel`, and the local `updated_at` matches the vendor's.
+- `{"category":"nonsense"}` returns 400, and the vendor isn't called.
+- `{"category": null}` returns 200, and the row is null both at the vendor and locally.
+- Sending the current category returns 200, and the vendor isn't called.
+- A vendor error returns 502 and leaves the local row unchanged. A vendor 404 removes the local row.
+- The body sent to the vendor is exactly `{"category": ...}`.
+- In the UI, after a change, the list, the summary and the inbox all update without a manual reload.

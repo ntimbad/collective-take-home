@@ -22,6 +22,10 @@ def patch_list(rows=None, exc=None):
     return mock.patch.object(vendor, "list_all", side_effect=exc, return_value=rows)
 
 
+def patch_get(result=None, exc=None):
+    return mock.patch.object(vendor, "get", side_effect=exc, return_value=result)
+
+
 class SyncTests(TestCase):
     def test_upsert_is_idempotent(self):
         with patch_list([row(1), row(2)]):
@@ -38,13 +42,38 @@ class SyncTests(TestCase):
             sync.sync_transactions()
         self.assertEqual(Transaction.objects.get(id="txn_000001").category, "travel")
 
-    def test_deletes_rows_missing_upstream(self):
+    def test_deletes_rows_confirmed_gone_upstream(self):
         with patch_list([row(1), row(2)]):
             sync.sync_transactions()
-        with patch_list([row(1)]):
+        with patch_list([row(1)]), patch_get(exc=vendor.VendorError(404, "not_found", "gone")) as g:
             result = sync.sync_transactions()
+        g.assert_called_once_with("txn_000002")
         self.assertEqual(result["deleted"], 1)
         self.assertEqual(list(Transaction.objects.values_list("id", flat=True)), ["txn_000001"])
+
+    def test_keeps_and_refreshes_row_skipped_by_crawl(self):
+        # Offset cursor shifted mid-crawl: row 2 still exists but the crawl missed it.
+        with patch_list([row(1), row(2, category="meals")]):
+            sync.sync_transactions()
+        with patch_list([row(1)]), patch_get(row(2, category="travel")):
+            result = sync.sync_transactions()
+        self.assertEqual(result["deleted"], 0)
+        self.assertEqual(Transaction.objects.get(id="txn_000002").category, "travel")
+
+    def test_keeps_row_when_confirmation_fails(self):
+        with patch_list([row(1), row(2)]):
+            sync.sync_transactions()
+        with patch_list([row(1)]), patch_get(exc=vendor.VendorError(None, "vendor_unavailable", "timeout")):
+            result = sync.sync_transactions()
+        self.assertEqual(result["deleted"], 0)
+        self.assertEqual(Transaction.objects.count(), 2)
+
+    def test_no_confirmation_calls_when_nothing_missing(self):
+        with patch_list([row(1)]):
+            sync.sync_transactions()
+        with patch_list([row(1)]), patch_get() as g:
+            sync.sync_transactions()
+        g.assert_not_called()
 
     def test_failed_crawl_deletes_nothing(self):
         with patch_list([row(1), row(2)]):
