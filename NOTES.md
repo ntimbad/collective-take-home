@@ -1,0 +1,105 @@
+# Notes
+
+## What I built, and the decisions I made
+_TODO_
+
+## My idea (#4)
+_TODO: the problem, why it matters, how I'd know it worked._
+
+## Where AI helped, and where it was wrong
+
+AI wrote most of the first plans and code quickly. The places where I had to step in are the parts I'd most want to talk about.
+
+### 1. The AI picked the sync design without asking whether it scales
+**What the AI did:** the plan mirrored Ledgerly into Postgres with a full crawl on every sync and a lazy refresh every 60s. It listed incremental sync only as an "out of scope" next step. The scale question appeared as a single line in an interview-prep file, not as a design risk. When I asked what "cache" meant here, the AI explained the design without mentioning what it costs.
+
+**What I did:** I asked what happens with millions of members. Each sync re-downloads a member's whole history, around 100 requests for 10k transactions. One sync a minute for 1M active members is about 1.7M vendor requests per second. Ledgerly also has no webhooks and no `updated_since` filter, so the fix has to come partly from the vendor.
+
+**Result:** scale is now trade-off #1 below. The full crawl stays because it fits this exercise, and the path forward is written down: webhooks or an incremental feed from the vendor, background workers, per-member scheduling, and a recent-pages hybrid crawl until the vendor offers more.
+
+### 2. "A complete crawl makes it safe to delete" was wrong
+**What the AI did:** the sync deleted any local row that a complete crawl didn't return. It treated "the crawl finished without errors" as proof that a missing row had been deleted at Ledgerly.
+
+**Why that's wrong:** Ledgerly's cursor is a plain offset (`vendor/server.py`). If a row is deleted mid-crawl, later rows shift up by one, and the row at the page boundary gets skipped. The crawl still finishes cleanly, so we'd delete a real transaction from the member's list and summary.
+
+**What I did:** the AI first suggested waiting for a row to miss two syncs in a row, and called the problem a nice-to-have because the row comes back on the next sync. I pushed for confirming each missing row with `GET /v1/transactions/{id}` before deleting:
+- `404` means delete it.
+- `200` means the crawl skipped it, so keep it and refresh it.
+- Any other error means we're unsure, so keep it.
+
+That's correct immediately, and it usually costs nothing extra, because normally nothing is missing. "A transaction briefly disappears" isn't acceptable in a money app.
+
+### 3. Questioning whether rows really change found the offset cursor
+**What the AI did:** the plan assumed the cursor was an offset and that rows change, without checking either.
+
+**What I did:** I asked whether rows really change and what the contract says. The contract does promise it: pending rows post under the same `id`, and `updated_at` changes. Reading `vendor/server.py` then confirmed the offset cursor, which is what exposed #2. It also showed the mock never actually switches a row from pending to posted. We plan for that anyway because the contract promises it.
+
+### 4. Mocked tests were hiding the most important assumption
+**What the AI did:** every sync test mocked `vendor.get` and assumed a real HTTP 404 becomes `not_found`. If that mapping were wrong, sync would never delete anything, and every test would still pass.
+
+**What I did:** I asked whether the missing-row path and the `GET` were really covered. That led to tests for the HTTP-to-error mapping in `vendor.py` (404 is `not_found`; 500, unreachable and timeout are not), plus mixed-result and failure cases for the confirmation step.
+
+### 5. Cutting issues that only exist because Ledgerly is a mock
+**What the AI did:** it listed "Ledgerly keeps state in memory, so a restart wipes recategorizations" as the second-biggest discussion point, and put it in the plans.
+
+**What I did:** I cut it. Ledgerly stands in for a real vendor, so its in-memory store isn't a product problem. Raising it would spend interview time on the test harness instead of the product. That's now a rule for writing plans in `CLAUDE.md`.
+
+## What I'd do with another day
+_TODO_
+
+---
+
+## Trade-offs worth discussing
+
+### 1. Sync does not scale (the big one)
+
+**What I built:** Postgres holds a copy of Ledgerly's data. Every sync does a full crawl: it fetches every page, upserts by `id`, and deletes rows Ledgerly no longer returns. A sync runs on startup, when the member clicks Refresh, and on read when the copy is older than 60s.
+
+**Why it fits this exercise:** there are 5 rows and one member. The contract has no webhooks and no `updated_since` filter, and it sorts by `posted_on`, not `updated_at`. That means a full crawl is the only way to be sure we've caught every edit and deletion.
+
+**Why it breaks at scale:**
+- Each sync re-downloads a member's whole history. 10k transactions means about 100 requests, even when nothing changed.
+- 1M active members syncing once a minute is about 17k syncs/s, or roughly 1.7M vendor requests/s. The vendor would rate-limit us long before that.
+- Most syncs find no changes, so almost all of that work is wasted.
+- Syncing inside a request makes page loads slow.
+
+**What I'd do in a real product:**
+1. Ask Ledgerly for **webhooks** and an **incremental change feed** (`updated_since` or a change cursor). This is the real fix.
+2. Move sync into **background workers** (a queue), never inside a request.
+3. **Schedule per member:** sync on webhook, on activity, or nightly, not on a fixed 60s timer.
+4. Add **rate limiting and backoff** against the vendor.
+5. Until the vendor adds those, use a **hybrid crawl**: crawl the recent pages often, since new and pending rows land there, and run a full crawl nightly. The cost is that edits to old rows show up late.
+
+**What stays the same at scale:** reads come from our database, writes go to the vendor first, the vendor is the source of truth, and the app falls back to stale data when the vendor is down.
+
+### 2. The cursor is an offset, and rows change
+The contract says rows change: "A pending row can later post with the same `id` and changes", and `updated_at` "changes whenever the row changes." Rows can also be edited with `PUT`, deleted, or added. Upserting by `id` handles edits and pending-to-posted.
+
+The harder part is the cursor. It's a plain offset into a list sorted by `posted_on` descending. If a row is deleted or inserted during a crawl, every later row shifts:
+- **A delete during the crawl** means one row gets **skipped**. If we then delete everything we didn't see, we remove a row that still exists.
+- **An insert during the crawl** means one row appears **twice**.
+
+**What I do:**
+- Dedupe by `id` within a crawl.
+- Before deleting a row the crawl didn't return, confirm it with `GET /v1/transactions/{id}`. A `404` means delete it. A `200` means the crawl skipped it, so we keep it and refresh it. Any other error means we're unsure, so we keep it.
+- Make all vendor calls before the DB transaction, then upsert and delete in a single transaction.
+
+**Limits:** each missing row costs one GET, so a mass delete upstream would need a cap per sync. The real fix is a stable keyset cursor, like `(posted_on, id)`, or a change feed from the vendor.
+
+### 3. Income versus refunds
+A `credit` is not automatically income. A refund at a merchant is a credit in a spend category, and counting it as income overstates earnings. The summary nets refunds against their spend category and counts only `income` credits as income. A credit with a `null` category is ambiguous, so it goes to review instead of being assumed to be income. For a self-employed member, getting income wrong affects taxes.
+
+### 4. Pending transactions
+Pending rows can post later with a different amount or merchant under the same `id`. Do we include them in the monthly summary? I include them and flag them. Leaving them out understates spend, and including them silently can show numbers that later change.
+
+### 5. Concurrent edits
+The vendor `PUT` has no version check, so two tabs editing the same row means the last write wins. We could compare `updated_at` before writing, but the vendor can't enforce that, so a race is still possible. We refetch after every write so the UI shows what Ledgerly actually stored.
+
+### 6. Who owns the category list
+Ledgerly accepts any string as a category. We define our own fixed list and validate writes against it. Open question: what should we show when the vendor sends a category outside our list? Today we normalize empty or whitespace to uncategorized. A real product needs a mapping layer. Also, `other` is a deliberate choice by the member, while `null` means nobody has looked at it yet.
+
+### 7. Multiple members and auth
+The contract has no concept of a member, just one shared list. A real product needs per-member vendor credentials, sync scoped to each member, and strict data isolation in our database. That is out of scope here, and it is the first thing I'd build next.
+
+### 8. Freshness and the user experience
+The data can be up to about 60s old, or older if the vendor is down. The UI shows "last synced" and a stale banner. Is that acceptable for a money app? For spending insights, probably yes. For anything involving balances or payments, it is not.
