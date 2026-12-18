@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, Filters, Transaction, formatMoney, listCategories, listTransactions } from "../api";
+import { CategorySelect, Toast, useRecategorize } from "../recategorize";
 
 const FILTER_KEYS = ["category", "from", "to"] as const;
 
@@ -30,6 +31,15 @@ export function Transactions() {
   const [categories, setCategories] = useState<string[]>([]);
   const [state, setState] = useState<State>({ kind: "loading" });
   const [loadingMore, setLoadingMore] = useState(false);
+
+  // A recategorized row stays in view even if it no longer matches the filter, so it doesn't vanish mid-click.
+  const recat = useRecategorize((id, row) =>
+    setState((s) =>
+      s.kind !== "ready"
+        ? s
+        : { ...s, rows: row ? s.rows.map((r) => (r.id === id ? row : r)) : s.rows.filter((r) => r.id !== id) },
+    ),
+  );
 
   useEffect(() => {
     listCategories().then(setCategories, () => setCategories([]));
@@ -72,6 +82,7 @@ export function Transactions() {
 
   return (
     <section>
+      <Toast message={recat.toast} onDismiss={recat.dismissToast} />
       <h1>Transactions</h1>
 
       <form className="filters" onSubmit={(e) => e.preventDefault()}>
@@ -146,7 +157,14 @@ export function Transactions() {
                   <td className="truncate muted" title={t.description}>
                     {t.description}
                   </td>
-                  <td>{t.category ? t.category : <span className="chip uncategorized">Uncategorized</span>}</td>
+                  <td>
+                    <CategorySelect
+                      value={t.category}
+                      categories={categories}
+                      disabled={recat.busy.has(t.id)}
+                      onChange={(c) => recat.change(t, c)}
+                    />
+                  </td>
                   <td>{t.status === "pending" ? <span className="chip pending">Pending</span> : "Posted"}</td>
                   <td className={`num ${t.direction}`}>
                     {formatMoney(t.signed_amount_cents, t.currency)}

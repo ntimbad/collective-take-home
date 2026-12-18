@@ -55,3 +55,9 @@ h2 { font-size: 1.1rem; margin: 24px 0 8px; }
 .bar-track { height: 10px; background: #f0f0f0; border-radius: 5px; overflow: hidden; }
 .bar { display: block; height: 100%; background: var(--debit); }
 .bar.refund { background: var(--credit); }
+
+.category-select { font: inherit; font-size: 0.9rem; padding: 2px 4px; max-width: 100%; }
+.category-select.uncategorized { border: 1px dashed var(--muted); color: var(--muted); border-radius: 4px; }
+.toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; gap: 12px; align-items: center;
+  background: var(--fg); color: #fff; padding: 10px 14px; border-radius: 6px; max-width: calc(100% - 32px); }
+.toast button { background: none; border: 0; color: #fff; font-size: 1.1rem; padding: 0 4px; }

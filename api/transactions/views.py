@@ -1,7 +1,7 @@
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from . import categories, queries, summary, sync, vendor
+from . import categories, queries, recategorize, summary, sync, vendor
 
 
 def error_response(status: int, code: str, message: str) -> Response:
@@ -59,3 +59,20 @@ def summary_view(request):
 @api_view(["GET"])
 def summary_months_view(request):
     return Response({"months": summary.months_with_data()})
+
+
+@api_view(["PATCH"])
+def transaction_detail_view(request, txn_id):
+    body = request.data
+    if not isinstance(body, dict) or set(body) != {"category"}:
+        return error_response(400, "bad_request", 'Body must be {"category": string | null}.')
+    try:
+        txn = recategorize.recategorize(txn_id, body["category"])
+    except ValueError as e:
+        return error_response(400, "bad_request", str(e))
+    except recategorize.NotFound:
+        return error_response(404, "not_found", f"Transaction {txn_id} not found.")
+    except vendor.VendorError as e:
+        # e.message is technical (urllib errors); the code carries the detail, the message is for the member.
+        return error_response(502, e.code, "Ledgerly didn't save the change. Try again in a moment.")
+    return Response(queries.serialize(txn))
