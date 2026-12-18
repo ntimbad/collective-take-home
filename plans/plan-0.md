@@ -32,7 +32,7 @@ Nothing. Every other plan depends on this one.
    - `404`: really deleted, so delete it.
    - `200`: the crawl skipped it, so keep it and upsert the returned row.
    - Any other error: unsure, so keep it.
-4. In one DB transaction, upsert all rows and delete only the confirmed ones.
+4. In one DB transaction, upsert the rows and delete only the confirmed ones. Lock the local rows first, and skip any whose `updated_at` is newer than the crawled copy. Otherwise a recategorize saved mid-crawl (plan 3) would be overwritten by the older snapshot.
 
 Steps 1 to 3 call the vendor before the transaction opens. Step 4 touches only the database.
 
@@ -47,6 +47,7 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 4 touches only t
 | The same row appears twice in a crawl | Dedupe by `id`. |
 | The crawl skips a row that still exists | The confirmation `GET` returns 200, so we keep the row. |
 | Confirmation times out | Keep the row. The next sync will check it again. |
+| The member recategorizes during a crawl | The local row is newer than the crawled copy, so sync skips it. |
 
 ## Out of scope / known limits
 - **Scale:** a full crawl on every sync plus a 60s lazy refresh won't work for millions of members. The fix is webhooks or an incremental feed from the vendor, plus background workers. See `NOTES.md` #1.

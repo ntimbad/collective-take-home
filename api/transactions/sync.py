@@ -1,6 +1,6 @@
 """Mirror Ledgerly into Postgres."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from django.db import transaction
 from django.utils import timezone
@@ -47,6 +47,17 @@ def confirm_missing(unique: dict, candidate_ids) -> list[str]:
     return gone
 
 
+def _newer(local: str | None, crawled: str) -> bool:
+    """True if our row's `updated_at` is strictly later than the crawled one. If either can't be parsed,
+    trust the vendor (False)."""
+    if not local:
+        return False
+    try:
+        return datetime.fromisoformat(local) > datetime.fromisoformat(crawled)
+    except (TypeError, ValueError):
+        return False
+
+
 def sync_transactions() -> dict:
     """Full crawl, confirm unseen rows, then upsert and delete in one DB transaction.
     All vendor calls happen before the DB is touched, so a failed crawl changes nothing."""
@@ -60,8 +71,14 @@ def sync_transactions() -> dict:
     candidates = list(Transaction.objects.exclude(id__in=unique.keys()).values_list("id", flat=True))
     gone = confirm_missing(unique, candidates)
 
-    models = [to_model(r) for r in unique.values()]
     with transaction.atomic():
+        # A recategorize can land while we crawl. Lock our rows and keep any that are newer than the
+        # crawled copy, so an old snapshot doesn't undo the member's change. A PUT that arrives now
+        # waits for the lock and then writes its (newer) row on top.
+        local = dict(
+            Transaction.objects.select_for_update().filter(id__in=unique.keys()).values_list("id", "updated_at")
+        )
+        models = [to_model(r) for r in unique.values() if not _newer(local.get(r["id"]), r["updated_at"])]
         Transaction.objects.bulk_create(
             models, update_conflicts=True, unique_fields=["id"], update_fields=FIELDS + ["synced_at"]
         )

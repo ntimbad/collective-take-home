@@ -42,6 +42,24 @@ class SyncTests(TestCase):
             sync.sync_transactions()
         self.assertEqual(Transaction.objects.get(id="txn_000001").category, "travel")
 
+    def test_crawl_does_not_undo_newer_local_change(self):
+        # Sync crawls the old row, then a recategorize saves a newer one before sync writes.
+        with patch_list([row(1)]):
+            sync.sync_transactions()
+        Transaction.objects.filter(id="txn_000001").update(category="travel", updated_at="2026-12-17T10:00:00Z")
+        with patch_list([row(1, category=None, updated_at="2026-10-01T00:00:00Z")]):
+            result = sync.sync_transactions()
+        self.assertEqual(Transaction.objects.get(id="txn_000001").category, "travel")
+        self.assertEqual(result["upserted"], 0)
+
+    def test_crawl_applies_newer_vendor_change(self):
+        with patch_list([row(1)]):
+            sync.sync_transactions()
+        with patch_list([row(1, category="meals", status="pending", updated_at="2026-10-02T00:00:00Z")]):
+            sync.sync_transactions()
+        t = Transaction.objects.get(id="txn_000001")
+        self.assertEqual((t.category, t.status), ("meals", "pending"))
+
     def test_deletes_rows_confirmed_gone_upstream(self):
         with patch_list([row(1), row(2)]):
             sync.sync_transactions()
