@@ -1,0 +1,60 @@
+// The only module that calls our API.
+
+export type Transaction = {
+  id: string;
+  posted_on: string;
+  merchant: string;
+  description: string;
+  amount_cents: number;
+  signed_amount_cents: number;
+  direction: "debit" | "credit";
+  currency: string;
+  category: string | null;
+  status: "pending" | "posted";
+};
+
+export type TransactionPage = {
+  results: Transaction[];
+  next_cursor: string | null;
+  last_synced_at: string | null;
+  stale: boolean;
+};
+
+export type Filters = { category?: string; from?: string; to?: string };
+
+export class ApiError extends Error {
+  constructor(public status: number, public code: string, message: string) {
+    super(message);
+  }
+}
+
+async function get<T>(path: string): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(path);
+  } catch {
+    throw new ApiError(0, "network", "Can't reach the server.");
+  }
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    // No error body means our API never answered (e.g. the dev proxy couldn't reach it).
+    const err = body?.error ?? { code: "network", message: "Can't reach the server." };
+    throw new ApiError(res.status, err.code, err.message);
+  }
+  return body as T;
+}
+
+export function listTransactions(filters: Filters, cursor?: string | null) {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(filters)) if (v) q.set(k, v);
+  if (cursor) q.set("cursor", cursor);
+  return get<TransactionPage>(`/api/transactions?${q}`);
+}
+
+export async function listCategories() {
+  return (await get<{ categories: string[] }>("/api/categories")).categories;
+}
+
+export function formatMoney(cents: number, currency: string) {
+  return new Intl.NumberFormat("en-US", { style: "currency", currency, signDisplay: "always" }).format(cents / 100);
+}
