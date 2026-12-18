@@ -20,16 +20,20 @@ Plan 0 (`vendor.update` and the category list). The UI part needs plan 1.
 
 | Situation | Response |
 |---|---|
+| Body isn't exactly `{"category": ...}` | 400. The vendor isn't called. |
 | Category not in our list | 400. The vendor isn't called. |
 | Id not in our table | 404. |
 | Same category as now | 200. The vendor isn't called. |
 | Vendor succeeds | Overwrite the local row with the vendor's response and return 200 with that row. |
 | Vendor returns 404 (deleted upstream) | Delete the local row and return 404. |
-| Vendor timeout or error | Return 502 with the error shape. The local row is unchanged. |
+| Vendor timeout or error | Return 502 with the vendor's error code and a plain message for the member. The local row is unchanged. |
 
-**"Shows up everywhere":** the list and the summary both read the same local table, so updating one row updates both. After a successful change, the UI also refetches the summary and the review inbox.
+**"Shows up everywhere":** the list and the summary both read the same local table, so updating one row updates both. Each page fetches on open, so the summary (and the inbox in plan 4) shows the change without a manual reload.
 
-**UI:** an inline native `<select>` on each row. The change shows immediately, rolls back with a toast if it fails, and the control is disabled while the request is in flight. A shared `useRecategorize` hook is reused by the review inbox (plan 4).
+**UI** (`web/src/recategorize.tsx`: `useRecategorize`, `CategorySelect`, `Toast`; reused by the review inbox in plan 4):
+- An inline native `<select>` on each row, with Uncategorized as the first option.
+- The change shows immediately, rolls back with a toast if it fails, and the control is disabled while the request is in flight. A vendor 404 removes the row and says so.
+- A recategorized row stays in the list even if it no longer matches the current filter, so it doesn't vanish mid-click. The next load applies the filter.
 
 ## Edge cases
 | Case | Handling |

@@ -44,6 +44,13 @@ That's correct immediately, and it usually costs nothing extra, because normally
 
 **What I did:** I cut it. Ledgerly stands in for a real vendor, so its in-memory store isn't a product problem. Raising it would spend interview time on the test harness instead of the product. That's now a rule for writing plans in `CLAUDE.md`.
 
+### 6. A sync could quietly undo a recategorize
+**What the AI did:** it built recategorize (vendor first, then the local row from the vendor's response) and said the change "shows up everywhere". It didn't check how that interacts with sync.
+
+**What I did:** I asked how a pending row becomes posted when we've already called `PUT` on it. Working through that showed a race. Sync downloads the whole list, then writes at the end. If the member recategorizes in between, sync writes its older copy over the new category. Ledgerly still had the right value, so the next sync would fix it, but for up to a minute the member would see their change undone.
+
+**Result:** sync now locks the rows it's about to write and skips any whose local `updated_at` is newer than the crawled copy. A `PUT` that arrives during that write waits for the lock, then saves on top. There are tests for both directions: a newer local change survives, and a newer vendor change still applies. I also raised an open question for the vendor (trade-off #9).
+
 ## What I'd do with another day
 _TODO_
 
@@ -103,3 +110,14 @@ The contract has no concept of a member, just one shared list. A real product ne
 
 ### 8. Freshness and the user experience
 The data can be up to about 60s old, or older if the vendor is down. The UI shows "last synced" and a stale banner. Is that acceptable for a money app? For spending insights, probably yes. For anything involving balances or payments, it is not.
+
+### 9. Does posting keep the member's category?
+Status belongs to the bank and category belongs to the member. Our `PUT` sends only `{"category": ...}`, so it never touches status. When the bank settles a pending charge, Ledgerly flips the same row to `posted`, and the next sync copies that, along with any amount or merchant change.
+
+The contract says a pending row "can later post with the same `id`", but not whether the category survives posting. If a real vendor reset it, the member's choice would quietly disappear. Two things I'd do:
+- **Ask the vendor** whether posting keeps the category.
+- **Guard against it anyway:** if a row goes from pending to posted and loses a category we set, write the category back, or at least send the row to review.
+
+A related case: a bank could drop the pending row and post a new one under a different `id`. Sync handles that correctly (the old row's `GET` returns 404, so it's deleted, and the new row is inserted), but the category is lost. Matching on merchant, amount and date could carry it over.
+
+The mock never moves a row from pending to posted, so none of this shows up in the demo.

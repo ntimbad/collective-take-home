@@ -4,6 +4,7 @@ from . import views
 
 urlpatterns = [
     path("api/transactions", views.transactions_view),
+    path("api/transactions/<str:txn_id>", views.transaction_detail_view),
     path("api/sync", views.sync_view),
     path("api/categories", views.categories_view),
     path("api/summary", views.summary_view),

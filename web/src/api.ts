@@ -28,10 +28,10 @@ export class ApiError extends Error {
   }
 }
 
-async function get<T>(path: string): Promise<T> {
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(path);
+    res = await fetch(path, init);
   } catch {
     throw new ApiError(0, "network", "Can't reach the server.");
   }
@@ -48,11 +48,11 @@ export function listTransactions(filters: Filters, cursor?: string | null) {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(filters)) if (v) q.set(k, v);
   if (cursor) q.set("cursor", cursor);
-  return get<TransactionPage>(`/api/transactions?${q}`);
+  return request<TransactionPage>(`/api/transactions?${q}`);
 }
 
 export async function listCategories() {
-  return (await get<{ categories: string[] }>("/api/categories")).categories;
+  return (await request<{ categories: string[] }>("/api/categories")).categories;
 }
 
 export function formatMoney(cents: number, currency: string) {
@@ -73,9 +73,17 @@ export type Summary = {
 };
 
 export function getSummary(month: string) {
-  return get<Summary>(`/api/summary?month=${encodeURIComponent(month)}`);
+  return request<Summary>(`/api/summary?month=${encodeURIComponent(month)}`);
 }
 
 export async function listSummaryMonths() {
-  return (await get<{ months: string[] }>("/api/summary/months")).months;
+  return (await request<{ months: string[] }>("/api/summary/months")).months;
+}
+
+export function recategorize(id: string, category: string | null) {
+  return request<Transaction>(`/api/transactions/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ category }),
+  });
 }
