@@ -31,13 +31,6 @@ export function Transactions() {
   const [state, setState] = useState<State>({ kind: "loading" });
   const [loadingMore, setLoadingMore] = useState(false);
 
-  // Back/forward restores the filters from the URL.
-  useEffect(() => {
-    const onPop = () => setFilters(readFilters());
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, []);
-
   useEffect(() => {
     listCategories().then(setCategories, () => setCategories([]));
   }, []);

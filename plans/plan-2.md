@@ -23,7 +23,7 @@ Plan 0. Plan 1 is needed only for the links into the filtered transactions page.
 - Income = credits in `income`.
 - Spend = debits minus refunds, which are credits in non-income categories.
 - Net = income minus spend.
-- Integer cents everywhere.
+- Integer cents everywhere. Only USD rows are summed, since we never add across currencies.
 - A category total can be negative when a refund is bigger than that month's spend. We show it rather than clamping it at 0, so the totals still add up.
 
 **`GET /api/summary?month=YYYY-MM`**: the logic lives in `summary.py` as `summarize(month)`, using DB `GROUP BY`. The view holds no logic.
@@ -33,15 +33,16 @@ Plan 0. Plan 1 is needed only for the links into the filtered transactions page.
  unclassified_credit_cents, by_category: [{category, spend_cents}], last_synced_at, stale}
 ```
 - A missing or malformed `month` returns 400. A month with no data returns 200 with zeros.
+- `by_category` is sorted by spend, largest first. Uncategorized is `category: null`.
 - Categories that had activity are listed even when they net to 0 (software is 0 after the Figma refund), because it shows the refund fully offset the spend.
 
 **`GET /api/summary/months`** returns the months that have data, for the picker.
 
-**UI** (`web/src/pages/Summary.tsx`):
-- A month picker that defaults to the latest month with data.
-- Three headline numbers: Spend, Income and Net.
-- Category bars. Clicking one opens the transactions page filtered to that category and month. Uncategorized links to the review inbox.
-- An empty-month state.
+**UI** (`web/src/pages/Summary.tsx` at `/summary`; `App.tsx` has a two-link nav using `pushState`, no router library):
+- A month picker that defaults to the latest month with data. The month lives in the URL (`?month=`).
+- Three headline numbers: Spend, Income and Net, plus a note when some of it is pending or when money in has no category.
+- Category bars. Clicking one opens the transactions page filtered to that category and month. Uncategorized opens `?category=uncategorized` for now, and plan 4 points it at the review inbox.
+- Empty-month, loading, error-with-retry and stale states.
 
 ## Edge cases
 | Case | Handling |
