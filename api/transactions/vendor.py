@@ -57,6 +57,10 @@ def list_all() -> list[dict]:
             return rows
 
 
+def health() -> str:
+    return _request("GET", "/health")["status"]
+
+
 def get(txn_id: str) -> dict:
     return _request("GET", f"/v1/transactions/{txn_id}")
 

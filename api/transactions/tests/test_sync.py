@@ -68,6 +68,49 @@ class SyncTests(TestCase):
         self.assertEqual(result["deleted"], 0)
         self.assertEqual(Transaction.objects.count(), 2)
 
+    def test_keeps_row_on_vendor_http_error_other_than_404(self):
+        with patch_list([row(1), row(2)]):
+            sync.sync_transactions()
+        with patch_list([row(1)]), patch_get(exc=vendor.VendorError(500, "vendor_error", "boom")):
+            result = sync.sync_transactions()
+        self.assertEqual(result["deleted"], 0)
+        self.assertTrue(Transaction.objects.filter(id="txn_000002").exists())
+
+    def test_mixed_candidates_each_handled_independently(self):
+        with patch_list([row(1), row(2), row(3), row(4)]):
+            sync.sync_transactions()
+
+        def fake_get(txn_id):
+            if txn_id == "txn_000002":
+                raise vendor.VendorError(404, "not_found", "gone")
+            if txn_id == "txn_000003":
+                return row(3, category="travel")
+            raise vendor.VendorError(None, "vendor_unavailable", "timeout")
+
+        with patch_list([row(1)]), mock.patch.object(vendor, "get", side_effect=fake_get) as g:
+            result = sync.sync_transactions()
+        self.assertEqual(g.call_count, 3)
+        self.assertEqual(result["deleted"], 1)
+        self.assertEqual(
+            dict(Transaction.objects.values_list("id", "category")),
+            {"txn_000001": None, "txn_000003": "travel", "txn_000004": None},
+        )
+
+    def test_refreshed_row_is_normalized(self):
+        with patch_list([row(1), row(2, category="meals")]):
+            sync.sync_transactions()
+        with patch_list([row(1)]), patch_get(row(2, category="  ")):
+            sync.sync_transactions()
+        self.assertIsNone(Transaction.objects.get(id="txn_000002").category)
+
+    def test_failed_crawl_makes_no_confirmation_calls(self):
+        with patch_list([row(1), row(2)]):
+            sync.sync_transactions()
+        with patch_list(exc=vendor.VendorError(None, "vendor_unavailable", "down")), patch_get() as g:
+            with self.assertRaises(vendor.VendorError):
+                sync.sync_transactions()
+        g.assert_not_called()
+
     def test_no_confirmation_calls_when_nothing_missing(self):
         with patch_list([row(1)]):
             sync.sync_transactions()
@@ -115,6 +158,22 @@ class SyncTests(TestCase):
 
 
 class EndpointTests(TestCase):
+    def test_transactions_503_when_never_synced_and_vendor_down(self):
+        with patch_list(exc=vendor.VendorError(None, "vendor_unavailable", "down")):
+            r = self.client.get("/api/transactions")
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(r.json()["error"]["code"], "vendor_unavailable")
+
+    def test_transactions_serves_stale_cache_when_vendor_down(self):
+        with patch_list([row(1)]):
+            sync.sync_transactions()
+        SyncState.objects.update(last_synced_at=timezone.now() - timedelta(minutes=5))
+        with patch_list(exc=vendor.VendorError(None, "vendor_unavailable", "down")):
+            r = self.client.get("/api/transactions")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["stale"])
+        self.assertEqual(len(r.json()["results"]), 1)
+
     def test_categories(self):
         body = self.client.get("/api/categories").json()
         self.assertIn("other", body["categories"])

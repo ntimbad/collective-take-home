@@ -25,6 +25,9 @@ def categories_view(request):
 @api_view(["GET"])
 def transactions_view(request):
     status = sync.ensure_fresh()
+    if status["last_synced_at"] is None:
+        # Never synced and the vendor is unreachable: say so, rather than showing "no transactions".
+        return error_response(503, "vendor_unavailable", "Couldn't load your transactions yet. Try again shortly.")
     try:
         rows, next_cursor = queries.page(request.query_params)
     except queries.BadRequest as e:

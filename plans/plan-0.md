@@ -38,7 +38,7 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 4 touches only t
 
 **When sync runs:** on API startup, on `POST /api/sync` (the Refresh button), and lazily when a read finds the cache older than 60s.
 
-**When Ledgerly is down:** serve the cache with `stale: true` and `last_synced_at`. If the cache is also empty, return a clear error, never a stack trace. Only `vendor.py` talks to Ledgerly, with a 5s timeout and a typed `VendorError`.
+**When Ledgerly is down:** serve the cache with `stale: true` and `last_synced_at`. If we have never synced, `GET /api/transactions` returns `503 vendor_unavailable`, so the UI can say "couldn't load" instead of "no transactions". `POST /api/sync` returns `502` when the vendor fails. Only `vendor.py` talks to Ledgerly, with a 5s timeout and a typed `VendorError`.
 
 ## Edge cases
 | Case | Handling |
@@ -57,7 +57,7 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 4 touches only t
 - `docker compose up --build` on a clean volume gives 5 rows with no manual step.
 - Syncing twice still gives 5 rows, with `deleted == 0`.
 - `curl -X DELETE localhost:8080/v1/transactions/txn_000005`, then `POST /api/sync`, removes the row locally.
-- With the vendor stopped, reads return cached rows with `stale: true`.
+- With the vendor stopped, reads return cached rows with `stale: true`. With no cache, they return `503`.
 - These tests pass: idempotent upsert, field update, confirmed delete (404), skipped row kept (200), unsure row kept (error), no confirmation calls when nothing is missing, failed crawl changes nothing, normalization, dedupe, and stale cache served.
 
 Run: `docker compose exec api python manage.py test transactions`
