@@ -47,6 +47,23 @@ class RecategorizeTests(TestCase):
         self.assertEqual(r.json()["error"]["code"], "bad_request")
         u.assert_not_called()
 
+    def test_income_on_debit_is_400_without_vendor_call(self):
+        with mock.patch.object(vendor, "update") as u:
+            r = self.patch({"category": "income"})  # txn_000004 is a debit
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["error"]["message"], "Only money coming in can be income.")
+        u.assert_not_called()
+        self.assertIsNone(Transaction.objects.get(id="txn_000004").category)
+
+    def test_income_on_credit_is_allowed(self):
+        from transactions.sync import to_model
+
+        to_model(row(7, direction="credit")).save()
+        with mock.patch.object(vendor, "update", return_value=row(7, direction="credit", category="income")) as u:
+            r = self.patch({"category": "income"}, txn_id="txn_000007")
+        self.assertEqual(r.status_code, 200)
+        u.assert_called_once_with("txn_000007", {"category": "income"})
+
     def test_bad_body_is_400(self):
         with mock.patch.object(vendor, "update") as u:
             for body in ({}, {"category": "meals", "description": "x"}, ["meals"]):

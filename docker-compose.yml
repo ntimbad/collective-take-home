@@ -24,6 +24,8 @@ services:
     build: ./api
     environment:
       VENDOR_URL: http://vendor:8080
+      SUGGEST_LLM_ENABLED: ${SUGGEST_LLM_ENABLED:-false}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     ports:
       - "8000:8000"
     volumes:

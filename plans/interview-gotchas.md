@@ -9,7 +9,7 @@
 | Rows change (pending -> posted, same id) | Upsert by id |
 | Rows get deleted | Reconcile local rows after full crawl |
 | Refund is a credit in a spend category | Net against category; only `income` credits are income |
-| `category` null | "Uncategorized" bucket and review inbox |
+| `category` null | "Uncategorized" bucket and the "To categorize" page |
 | Vendor accepts any category string and `""` | Normalize on sync; validate on write |
 | PUT accepts only `category` / `description` | Send only what changed |
 | Money | Integer cents everywhere |

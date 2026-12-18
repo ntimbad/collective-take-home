@@ -64,7 +64,8 @@ export type Summary = {
   spend_cents: number;
   income_cents: number;
   net_cents: number;
-  pending_cents: number;
+  pending_spend_cents: number;
+  pending_income_cents: number;
   uncategorized_cents: number;
   unclassified_credit_cents: number;
   by_category: { category: string | null; spend_cents: number }[];
@@ -87,3 +88,24 @@ export function recategorize(id: string, category: string | null) {
     body: JSON.stringify({ category }),
   });
 }
+
+export type Suggestion = { category: string; source: "history" | "rule" | "llm"; reason: string };
+export type ReviewRow = Transaction & { suggestion: Suggestion | null };
+export type Review = {
+  results: ReviewRow[];
+  count: number;
+  total_cents: number;
+  last_synced_at: string | null;
+  stale: boolean;
+};
+
+export function getReview() {
+  return request<Review>("/api/review");
+}
+
+export function getReviewCount() {
+  return request<{ count: number; total_cents: number }>("/api/review/count");
+}
+
+/** Fired after any category change, so the "To categorize" badge can refresh. */
+export const CATEGORY_CHANGED = "category-changed";

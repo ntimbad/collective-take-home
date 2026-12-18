@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, Filters, Transaction, formatMoney, listCategories, listTransactions } from "../api";
-import { CategorySelect, Toast, useRecategorize } from "../recategorize";
+import { CategoryEditor } from "../recategorize";
 
 const FILTER_KEYS = ["category", "from", "to"] as const;
 
@@ -33,13 +33,8 @@ export function Transactions() {
   const [loadingMore, setLoadingMore] = useState(false);
 
   // A recategorized row stays in view even if it no longer matches the filter, so it doesn't vanish mid-click.
-  const recat = useRecategorize((id, row) =>
-    setState((s) =>
-      s.kind !== "ready"
-        ? s
-        : { ...s, rows: row ? s.rows.map((r) => (r.id === id ? row : r)) : s.rows.filter((r) => r.id !== id) },
-    ),
-  );
+  const replaceRow = (row: Transaction) =>
+    setState((s) => (s.kind !== "ready" ? s : { ...s, rows: s.rows.map((r) => (r.id === row.id ? row : r)) }));
 
   useEffect(() => {
     listCategories().then(setCategories, () => setCategories([]));
@@ -82,7 +77,6 @@ export function Transactions() {
 
   return (
     <section>
-      <Toast message={recat.toast} onDismiss={recat.dismissToast} />
       <h1>Transactions</h1>
 
       <form className="filters" onSubmit={(e) => e.preventDefault()}>
@@ -158,12 +152,7 @@ export function Transactions() {
                     {t.description}
                   </td>
                   <td>
-                    <CategorySelect
-                      value={t.category}
-                      categories={categories}
-                      disabled={recat.busy.has(t.id)}
-                      onChange={(c) => recat.change(t, c)}
-                    />
+                    <CategoryEditor txn={t} categories={categories} onSaved={replaceRow} />
                   </td>
                   <td>{t.status === "pending" ? <span className="chip pending">Pending</span> : "Posted"}</td>
                   <td className={`num ${t.direction}`}>

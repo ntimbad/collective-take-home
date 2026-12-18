@@ -10,10 +10,11 @@ Plan 0. Plan 1 is needed only for the links into the filtered transactions page.
 | Assumption | Source | What we do |
 |---|---|---|
 | A credit is income **or** a refund | contract | Only credits with category `income` count as income. |
+| Money going out is never income | our choice | Plan 3 refuses `income` on a debit. A debit already marked income at the vendor is counted as spend in an "income" bar. |
 | A refund is a credit in a spend category | our choice | It reduces that category's spend. Counting it as income would overstate earnings. |
-| A credit with a `null` category is ambiguous | our choice | It's neither income nor netted against spend. We report it as `unclassified_credit_cents` and send it to the review inbox (plan 4). We don't guess with money. |
+| A credit with a `null` category is ambiguous | our choice | It's neither income nor netted against spend. We report it as `unclassified_credit_cents` and send it to the "To categorize" page (plan 4). We don't guess with money. |
 | Uncategorized debits are real spend | our choice | They get their own bucket and count toward total spend. |
-| Pending rows may still change | contract | Include them in totals and also report `pending_cents`. |
+| Pending rows may still change | contract | Include them in totals. Report `pending_spend_cents` and `pending_income_cents`, so the UI can say which number may change. |
 | `posted_on` is the member's local date | contract | A month is `[first day, first day of next month)` on `posted_on`. |
 | The seed is from October 2026, but today is December | vendor code | The UI defaults to the latest month with data, not the current month. |
 
@@ -29,7 +30,7 @@ Plan 0. Plan 1 is needed only for the links into the filtered transactions page.
 **`GET /api/summary?month=YYYY-MM`**: the logic lives in `summary.py` as `summarize(month)`, using DB `GROUP BY`. The view holds no logic.
 
 ```
-{month, spend_cents, income_cents, net_cents, pending_cents, uncategorized_cents,
+{month, spend_cents, income_cents, net_cents, pending_spend_cents, pending_income_cents, uncategorized_cents,
  unclassified_credit_cents, by_category: [{category, spend_cents}], last_synced_at, stale}
 ```
 - A missing or malformed `month` returns 400. A month with no data returns 200 with zeros.
@@ -40,8 +41,8 @@ Plan 0. Plan 1 is needed only for the links into the filtered transactions page.
 
 **UI** (`web/src/pages/Summary.tsx` at `/summary`; `App.tsx` has a two-link nav using `pushState`, no router library):
 - A month picker that defaults to the latest month with data. The month lives in the URL (`?month=`).
-- Three headline numbers: Spend, Income and Net, plus a note when some of it is pending or when money in has no category.
-- Category bars. Clicking one opens the transactions page filtered to that category and month. Uncategorized opens `?category=uncategorized` for now, and plan 4 points it at the review inbox.
+- Three headline numbers: Spend, Income and Net. A pending note sits inside the tile it affects ("incl. $312.75 pending" under Spend), and Net says it may change while anything is pending. A banner appears when money in has no category.
+- Category bars. Clicking one opens the transactions page filtered to that category and month. Uncategorized opens the "To categorize" page (plan 4).
 - Empty-month, loading, error-with-retry and stale states.
 
 ## Edge cases
@@ -56,7 +57,7 @@ Plan 0. Plan 1 is needed only for the links into the filtered transactions page.
 Currency conversion, a year view, a charting library.
 
 ## Done when
-- `GET /api/summary?month=2026-10` returns `spend_cents=35874`, `income_cents=850000`, `net_cents=814126`, `pending_cents=31275`, `uncategorized_cents=31275`, and `by_category` with meals 4599, software 0 and uncategorized 31275.
+- `GET /api/summary?month=2026-10` returns `spend_cents=35874`, `income_cents=850000`, `net_cents=814126`, `pending_spend_cents=31275`, `pending_income_cents=0`, `uncategorized_cents=31275`, and `by_category` with meals 4599, software 0 and uncategorized 31275.
   - Spend check: 4599 + 2400 + 31275 − 2400 = 35874.
 - `month=2026-11` returns 200 with all zeros and an empty `by_category`.
 - Tests pass for: refund netting, the null-category credit, month boundaries, an empty month, pending reported, and a bad month.

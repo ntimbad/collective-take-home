@@ -27,7 +27,8 @@ class SummaryTests(TestCase):
         self.assertEqual(body["spend_cents"], 35874)  # 4599 + 2400 + 31275 - 2400
         self.assertEqual(body["income_cents"], 850000)
         self.assertEqual(body["net_cents"], 814126)
-        self.assertEqual(body["pending_cents"], 31275)
+        self.assertEqual(body["pending_spend_cents"], 31275)  # the Delta flight is pending spend
+        self.assertEqual(body["pending_income_cents"], 0)
         self.assertEqual(body["uncategorized_cents"], 31275)
         self.assertEqual(body["unclassified_credit_cents"], 0)
         self.assertEqual(
@@ -47,6 +48,14 @@ class SummaryTests(TestCase):
         self.assertEqual(travel["spend_cents"], -10000)
         self.assertEqual(body["spend_cents"], 35874 - 10000)
         self.assertEqual(body["income_cents"], 850000)
+
+    def test_pending_is_split_by_the_number_it_affects(self):
+        add("p1", "2026-10-05", 100000, "credit", "income", status="pending")  # pending client payment
+        add("p2", "2026-10-06", 1000, "credit", "travel", status="pending")  # pending refund lowers spend
+        add("p3", "2026-10-07", 700, "credit", None, status="pending")  # unclassified: in neither number
+        body = self.get("2026-10").json()
+        self.assertEqual(body["pending_income_cents"], 100000)
+        self.assertEqual(body["pending_spend_cents"], 31275 - 1000)
 
     def test_null_category_credit_is_not_income(self):
         add("c1", "2026-10-03", 5000, "credit", None)
@@ -70,7 +79,8 @@ class SummaryTests(TestCase):
 
     def test_empty_month(self):
         body = self.get("2026-11").json()
-        for k in ("spend_cents", "income_cents", "net_cents", "pending_cents", "uncategorized_cents", "unclassified_credit_cents"):
+        for k in ("spend_cents", "income_cents", "net_cents", "pending_spend_cents", "pending_income_cents",
+                  "uncategorized_cents", "unclassified_credit_cents"):
             self.assertEqual(body[k], 0, k)
         self.assertEqual(body["by_category"], [])
 
