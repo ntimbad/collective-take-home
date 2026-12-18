@@ -6,4 +6,6 @@ urlpatterns = [
     path("api/transactions", views.transactions_view),
     path("api/sync", views.sync_view),
     path("api/categories", views.categories_view),
+    path("api/summary", views.summary_view),
+    path("api/summary/months", views.summary_months_view),
 ]

@@ -58,3 +58,24 @@ export async function listCategories() {
 export function formatMoney(cents: number, currency: string) {
   return new Intl.NumberFormat("en-US", { style: "currency", currency, signDisplay: "always" }).format(cents / 100);
 }
+
+export type Summary = {
+  month: string;
+  spend_cents: number;
+  income_cents: number;
+  net_cents: number;
+  pending_cents: number;
+  uncategorized_cents: number;
+  unclassified_credit_cents: number;
+  by_category: { category: string | null; spend_cents: number }[];
+  last_synced_at: string | null;
+  stale: boolean;
+};
+
+export function getSummary(month: string) {
+  return get<Summary>(`/api/summary?month=${encodeURIComponent(month)}`);
+}
+
+export async function listSummaryMonths() {
+  return (await get<{ months: string[] }>("/api/summary/months")).months;
+}

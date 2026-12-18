@@ -1,7 +1,7 @@
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from . import categories, queries, sync, vendor
+from . import categories, queries, summary, sync, vendor
 
 
 def error_response(status: int, code: str, message: str) -> Response:
@@ -22,12 +22,15 @@ def categories_view(request):
     return Response({"categories": categories.CATEGORIES})
 
 
+NEVER_SYNCED = (503, "vendor_unavailable", "Couldn't load your transactions yet. Try again shortly.")
+
+
 @api_view(["GET"])
 def transactions_view(request):
     status = sync.ensure_fresh()
     if status["last_synced_at"] is None:
         # Never synced and the vendor is unreachable: say so, rather than showing "no transactions".
-        return error_response(503, "vendor_unavailable", "Couldn't load your transactions yet. Try again shortly.")
+        return error_response(*NEVER_SYNCED)
     try:
         rows, next_cursor = queries.page(request.query_params)
     except queries.BadRequest as e:
@@ -39,3 +42,20 @@ def transactions_view(request):
             **status,
         }
     )
+
+
+@api_view(["GET"])
+def summary_view(request):
+    status = sync.ensure_fresh()
+    if status["last_synced_at"] is None:
+        return error_response(*NEVER_SYNCED)
+    try:
+        result = summary.summarize(request.query_params.get("month"))
+    except queries.BadRequest as e:
+        return error_response(400, "bad_request", str(e))
+    return Response({**result, **status})
+
+
+@api_view(["GET"])
+def summary_months_view(request):
+    return Response({"months": summary.months_with_data()})
