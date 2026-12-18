@@ -1,0 +1,102 @@
+from datetime import timedelta
+from unittest import mock
+
+from django.test import TestCase
+from django.utils import timezone
+
+from transactions import sync, vendor
+from transactions.models import SyncState, Transaction
+
+
+def row(i, **kw):
+    base = {
+        "id": f"txn_{i:06d}", "account_id": "acc", "posted_on": "2026-10-01",
+        "amount_cents": 100, "direction": "debit", "currency": "USD", "merchant": "M",
+        "category": None, "description": "", "status": "posted", "updated_at": "2026-10-01T00:00:00Z",
+    }
+    base.update(kw)
+    return base
+
+
+def patch_list(rows=None, exc=None):
+    return mock.patch.object(vendor, "list_all", side_effect=exc, return_value=rows)
+
+
+class SyncTests(TestCase):
+    def test_upsert_is_idempotent(self):
+        with patch_list([row(1), row(2)]):
+            first = sync.sync_transactions()
+            second = sync.sync_transactions()
+        self.assertEqual(first, {"upserted": 2, "deleted": 0, "seen": 2})
+        self.assertEqual(second["deleted"], 0)
+        self.assertEqual(Transaction.objects.count(), 2)
+
+    def test_upsert_updates_changed_fields(self):
+        with patch_list([row(1, category="meals")]):
+            sync.sync_transactions()
+        with patch_list([row(1, category="travel")]):
+            sync.sync_transactions()
+        self.assertEqual(Transaction.objects.get(id="txn_000001").category, "travel")
+
+    def test_deletes_rows_missing_upstream(self):
+        with patch_list([row(1), row(2)]):
+            sync.sync_transactions()
+        with patch_list([row(1)]):
+            result = sync.sync_transactions()
+        self.assertEqual(result["deleted"], 1)
+        self.assertEqual(list(Transaction.objects.values_list("id", flat=True)), ["txn_000001"])
+
+    def test_failed_crawl_deletes_nothing(self):
+        with patch_list([row(1), row(2)]):
+            sync.sync_transactions()
+        with patch_list(exc=vendor.VendorError(None, "vendor_unavailable", "down")):
+            with self.assertRaises(vendor.VendorError):
+                sync.sync_transactions()
+        self.assertEqual(Transaction.objects.count(), 2)
+        self.assertTrue(sync.sync_status()["stale"])
+
+    def test_normalizes_category(self):
+        with patch_list([row(1, category=""), row(2, category="   "), row(3, category=None), row(4, category=" meals ")]):
+            sync.sync_transactions()
+        cats = dict(Transaction.objects.values_list("id", "category"))
+        self.assertEqual(cats, {"txn_000001": None, "txn_000002": None, "txn_000003": None, "txn_000004": "meals"})
+
+    def test_dedupes_repeated_rows(self):
+        with patch_list([row(1), row(1), row(2)]):
+            result = sync.sync_transactions()
+        self.assertEqual(result["upserted"], 2)
+        self.assertEqual(Transaction.objects.count(), 2)
+
+    def test_ensure_fresh_survives_vendor_down_and_serves_cache(self):
+        with patch_list([row(1)]):
+            sync.sync_transactions()
+        SyncState.objects.update(last_synced_at=timezone.now() - timedelta(minutes=5))  # make it stale
+        with patch_list(exc=vendor.VendorError(None, "vendor_unavailable", "down")):
+            status = sync.ensure_fresh()
+        self.assertTrue(status["stale"])
+        self.assertEqual(Transaction.objects.count(), 1)
+
+    def test_ensure_fresh_skips_when_recent(self):
+        with patch_list([row(1)]):
+            sync.sync_transactions()
+        with patch_list([row(1)]) as m:
+            status = sync.ensure_fresh()
+        m.assert_not_called()
+        self.assertFalse(status["stale"])
+
+
+class EndpointTests(TestCase):
+    def test_categories(self):
+        body = self.client.get("/api/categories").json()
+        self.assertIn("other", body["categories"])
+        self.assertNotIn("uncategorized", body["categories"])
+
+    def test_sync_endpoint_ok_and_502(self):
+        with patch_list([row(1)]):
+            r = self.client.post("/api/sync")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["upserted"], 1)
+        with patch_list(exc=vendor.VendorError(None, "vendor_unavailable", "down")):
+            r = self.client.post("/api/sync")
+        self.assertEqual(r.status_code, 502)
+        self.assertEqual(r.json()["error"]["code"], "vendor_unavailable")
