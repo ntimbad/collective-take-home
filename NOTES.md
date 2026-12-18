@@ -3,8 +3,28 @@
 ## What I built, and the decisions I made
 _TODO_
 
-## My idea (#4)
-_TODO: the problem, why it matters, how I'd know it worked._
+## My idea (#4): a "To categorize" list with category suggestions
+
+**The problem:** self-employed members have to categorize their own spending, and it usually waits until tax time. Every uncategorized row makes the monthly summary less true and tax prep harder.
+
+**What I built:** a "To categorize" page listing every transaction with no category. The nav shows how many are waiting. Each one shows a suggested category and the reason for it, with Accept or a dropdown to pick something else. The summary shows a badge ("1 uncategorized, $312.75 not in a category") that links to it.
+
+Suggestions come from three tiers, and the first one with an answer wins:
+1. **The member's own history** for that merchant ("You categorized Figma as software 2 times").
+2. **A small table of well-known merchants** (Delta is travel).
+3. **An LLM**, off by default. It only sees merchant, description and amount, and its answer must be one of our categories.
+
+**Decisions:**
+- Suggestions are never applied automatically. Wrong money data is worse than missing data.
+- A credit with no category is on the list, because it might be income or a refund.
+- `other` is not on the list, because it's a deliberate choice.
+- History beats rules, because the member's own habits matter more than our guess.
+
+**How I'd know it worked:**
+- The share of spend, by dollars, that's categorized.
+- The median time from a transaction arriving to it being categorized.
+- The acceptance rate for each tier. A low rate for one tier means its suggestions are wrong.
+- Fewer uncategorized rows per member per week.
 
 ## Where AI helped, and where it was wrong
 
@@ -49,7 +69,9 @@ That's correct immediately, and it usually costs nothing extra, because normally
 
 **What I did:** I asked how a pending row becomes posted when we've already called `PUT` on it. Working through that showed a race. Sync downloads the whole list, then writes at the end. If the member recategorizes in between, sync writes its older copy over the new category. Ledgerly still had the right value, so the next sync would fix it, but for up to a minute the member would see their change undone.
 
-**Result:** sync now locks the rows it's about to write and skips any whose local `updated_at` is newer than the crawled copy. A `PUT` that arrives during that write waits for the lock, then saves on top. There are tests for both directions: a newer local change survives, and a newer vendor change still applies. I also raised an open question for the vendor (trade-off #9).
+**Result:** sync now locks the rows it's about to write and skips any we wrote locally after the crawl started. A `PUT` that arrives during that write waits for the lock, then saves on top. I also raised an open question for the vendor (trade-off #9).
+
+**And the AI's first fix was wrong too.** It first compared `updated_at` ("keep ours if it's newer"). During plan 4 testing, a row was stuck on a category Ledgerly no longer had. The mock had restarted with older seed timestamps, so sync kept the stale local copy forever. A real vendor's clock shouldn't go backwards, but a fix that never heals if it does is the wrong fix. The current rule targets exactly the race, and a test now recategorizes in the middle of a crawl instead of faking it with timestamps.
 
 ## What I'd do with another day
 _TODO_
@@ -95,6 +117,8 @@ The harder part is the cursor. It's a plain offset into a list sorted by `posted
 
 ### 3. Income versus refunds
 A `credit` is not automatically income. A refund at a merchant is a credit in a spend category, and counting it as income overstates earnings. The summary nets refunds against their spend category and counts only `income` credits as income. A credit with a `null` category is ambiguous, so it goes to review instead of being assumed to be income. For a self-employed member, getting income wrong affects taxes.
+
+The reverse case came up while testing. Marking a debit (a Delta flight) as `income` saved fine, but the summary didn't change: debits are never income, so it stayed spend in a bar labelled "income". I chose to **block income on debits** in the API, the dropdown and the suggester rather than support negative income. Real negative income exists (refunding a client, a bounced payment), but it's rare, and blocking prevents a confusing mistake. A row that's already a debit marked income at the vendor still shows as spend under "income". A real product would send it to review.
 
 ### 4. Pending transactions
 Pending rows can post later with a different amount or merchant under the same `id`. Do we include them in the monthly summary? I include them and flag them. Leaving them out understates spend, and including them silently can show numbers that later change.

@@ -1,7 +1,9 @@
+from django.db.models import Count, Sum
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from . import categories, queries, recategorize, summary, sync, vendor
+from . import categories, queries, recategorize, suggest, summary, sync, vendor
+from .models import Transaction
 
 
 def error_response(status: int, code: str, message: str) -> Response:
@@ -76,3 +78,28 @@ def transaction_detail_view(request, txn_id):
         # e.message is technical (urllib errors); the code carries the detail, the message is for the member.
         return error_response(502, e.code, "Ledgerly didn't save the change. Try again in a moment.")
     return Response(queries.serialize(txn))
+
+
+@api_view(["GET"])
+def review_view(request):
+    """Everything with no category, each with a suggestion the member can accept."""
+    status = sync.ensure_fresh()
+    if status["last_synced_at"] is None:
+        return error_response(*NEVER_SYNCED)
+    rows = list(Transaction.objects.filter(category__isnull=True).order_by("-posted_on", "-id"))
+    history = suggest.build_history()
+    return Response(
+        {
+            "results": [{**queries.serialize(t), "suggestion": suggest.suggest(t, history)} for t in rows],
+            "count": len(rows),
+            "total_cents": sum(t.amount_cents for t in rows),
+            **status,
+        }
+    )
+
+
+@api_view(["GET"])
+def review_count_view(request):
+    """Just the inbox size, for the nav badge. No suggestions, so it stays cheap on every page load."""
+    agg = Transaction.objects.filter(category__isnull=True).aggregate(count=Count("id"), total=Sum("amount_cents"))
+    return Response({"count": agg["count"], "total_cents": agg["total"] or 0})

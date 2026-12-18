@@ -47,12 +47,19 @@ def summarize(month: str) -> dict:
     by_category.sort(key=lambda g: (-g["spend_cents"], g["category"] or ""))
     spend = sum(g["spend_cents"] for g in by_category)
 
+    # How much of each headline number is still pending, so the UI can say which one may change.
+    # A pending credit with no category is in neither number (it's in unclassified_credit_cents).
+    pending = spend_rows.filter(status="pending")
+    pending_spend = _cents(pending, direction="debit") - _cents(pending, direction="credit")
+    pending_income = _cents(rows, status="pending", direction="credit", category=INCOME)
+
     return {
         "month": start.strftime("%Y-%m"),
         "spend_cents": spend,
         "income_cents": income,
         "net_cents": income - spend,
-        "pending_cents": _cents(rows, status="pending"),
+        "pending_spend_cents": pending_spend,
+        "pending_income_cents": pending_income,
         "uncategorized_cents": next((g["spend_cents"] for g in by_category if g["category"] is None), 0),
         "unclassified_credit_cents": unclassified_credit,
         "by_category": by_category,

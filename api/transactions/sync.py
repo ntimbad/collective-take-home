@@ -1,6 +1,6 @@
 """Mirror Ledgerly into Postgres."""
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from django.db import transaction
 from django.utils import timezone
@@ -47,20 +47,10 @@ def confirm_missing(unique: dict, candidate_ids) -> list[str]:
     return gone
 
 
-def _newer(local: str | None, crawled: str) -> bool:
-    """True if our row's `updated_at` is strictly later than the crawled one. If either can't be parsed,
-    trust the vendor (False)."""
-    if not local:
-        return False
-    try:
-        return datetime.fromisoformat(local) > datetime.fromisoformat(crawled)
-    except (TypeError, ValueError):
-        return False
-
-
 def sync_transactions() -> dict:
     """Full crawl, confirm unseen rows, then upsert and delete in one DB transaction.
     All vendor calls happen before the DB is touched, so a failed crawl changes nothing."""
+    crawl_started = timezone.now()
     try:
         rows = vendor.list_all()
     except vendor.VendorError:
@@ -72,13 +62,18 @@ def sync_transactions() -> dict:
     gone = confirm_missing(unique, candidates)
 
     with transaction.atomic():
-        # A recategorize can land while we crawl. Lock our rows and keep any that are newer than the
-        # crawled copy, so an old snapshot doesn't undo the member's change. A PUT that arrives now
-        # waits for the lock and then writes its (newer) row on top.
-        local = dict(
-            Transaction.objects.select_for_update().filter(id__in=unique.keys()).values_list("id", "updated_at")
-        )
-        models = [to_model(r) for r in unique.values() if not _newer(local.get(r["id"]), r["updated_at"])]
+        # A recategorize can land while we crawl. Its row came from the vendor after our snapshot, so
+        # skip any row written locally since the crawl started; the next sync picks it up again.
+        # Locking first makes a PUT that arrives now wait, then write its (newer) row on top.
+        # (Comparing `updated_at` instead would never heal if the vendor's timestamps ever went backwards.)
+        written_during_crawl = {
+            txn_id
+            for txn_id, synced_at in Transaction.objects.select_for_update()
+            .filter(id__in=unique.keys())
+            .values_list("id", "synced_at")
+            if synced_at >= crawl_started
+        }
+        models = [to_model(r) for r in unique.values() if r["id"] not in written_during_crawl]
         Transaction.objects.bulk_create(
             models, update_conflicts=True, unique_fields=["id"], update_fields=FIELDS + ["synced_at"]
         )

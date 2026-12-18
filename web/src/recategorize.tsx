@@ -1,79 +1,104 @@
-// Recategorize a row: show the change at once, roll back with a toast if Ledgerly doesn't save it.
-// Shared by the transactions page and the review inbox (plan 4).
-import { useCallback, useEffect, useState } from "react";
-import { ApiError, Transaction, recategorize } from "./api";
+// Change a row's category. Picking a category only marks it as edited; nothing is saved until the
+// member presses Update, and the row only changes once Ledgerly confirms. Shared by the transactions
+// page and the "To categorize" page.
+import { useEffect, useState } from "react";
+import { ApiError, CATEGORY_CHANGED, Transaction, recategorize } from "./api";
 
-/** `replace(id, row)` swaps a row in the caller's list; `row: null` removes it. */
-export function useRecategorize(replace: (id: string, row: Transaction | null) => void) {
-  const [busy, setBusy] = useState<Set<string>>(new Set());
-  const [toast, setToast] = useState<string | null>(null);
+type Status =
+  | { kind: "idle" }
+  | { kind: "saving" }
+  | { kind: "saved" }
+  | { kind: "error"; message: string }
+  | { kind: "gone" };
 
-  async function change(t: Transaction, category: string | null) {
-    if (category === t.category) return;
-    setBusy((b) => new Set(b).add(t.id));
-    replace(t.id, { ...t, category });
+export function CategoryEditor(props: {
+  txn: Transaction;
+  categories: string[];
+  /** Shows an Accept button that saves this category in one click ("To categorize" page). */
+  suggestion?: string;
+  onSaved: (row: Transaction) => void;
+}) {
+  const { txn } = props;
+  const [draft, setDraft] = useState<string | null | undefined>(undefined); // undefined = unchanged
+  const [status, setStatus] = useState<Status>({ kind: "idle" });
+
+  const value = draft === undefined ? txn.category : draft;
+  // Only money coming in can be income (the API enforces this too).
+  const options = props.categories.filter((c) => !(c === "income" && txn.direction === "debit"));
+  const edited = draft !== undefined;
+  const saving = status.kind === "saving";
+  const gone = status.kind === "gone";
+
+  useEffect(() => {
+    if (status.kind !== "saved") return;
+    const timer = setTimeout(() => setStatus({ kind: "idle" }), 3000);
+    return () => clearTimeout(timer);
+  }, [status]);
+
+  async function save(category: string | null) {
+    setStatus({ kind: "saving" });
     try {
-      replace(t.id, await recategorize(t.id, category));
+      const row = await recategorize(txn.id, category);
+      setDraft(undefined);
+      setStatus({ kind: "saved" });
+      props.onSaved(row);
+      window.dispatchEvent(new Event(CATEGORY_CHANGED));
     } catch (e) {
       const err = e as ApiError;
-      if (err.status === 404) {
-        replace(t.id, null);
-        setToast(`${t.merchant} was deleted in Ledgerly, so it's been removed here.`);
-      } else {
-        replace(t.id, t);
-        setToast(`Couldn't change ${t.merchant}'s category. ${err.message}`);
-      }
-    } finally {
-      setBusy((b) => {
-        const next = new Set(b);
-        next.delete(t.id);
-        return next;
-      });
+      if (err.status === 404) setStatus({ kind: "gone" });
+      else if (err.status === 400) setStatus({ kind: "error", message: err.message });
+      else setStatus({ kind: "error", message: "Update failed. Ledgerly didn't save it, try again later." });
     }
   }
 
-  const dismissToast = useCallback(() => setToast(null), []); // stable, so the toast timer doesn't reset
-  return { busy, toast, dismissToast, change };
-}
+  function pick(category: string | null) {
+    setDraft(category === txn.category ? undefined : category);
+    setStatus({ kind: "idle" });
+  }
 
-export function CategorySelect(props: {
-  value: string | null;
-  categories: string[];
-  disabled: boolean;
-  onChange: (category: string | null) => void;
-}) {
   return (
-    <select
-      className={`category-select ${props.value ? "" : "uncategorized"}`}
-      value={props.value ?? ""}
-      disabled={props.disabled}
-      aria-label="Category"
-      onChange={(e) => props.onChange(e.target.value || null)}
-    >
-      <option value="">Uncategorized</option>
-      {props.value && !props.categories.includes(props.value) && <option value={props.value}>{props.value}</option>}
-      {props.categories.map((c) => (
-        <option key={c} value={c}>
-          {c}
-        </option>
-      ))}
-    </select>
-  );
-}
-
-export function Toast({ message, onDismiss }: { message: string | null; onDismiss: () => void }) {
-  useEffect(() => {
-    if (!message) return;
-    const timer = setTimeout(onDismiss, 6000);
-    return () => clearTimeout(timer);
-  }, [message, onDismiss]);
-  if (!message) return null;
-  return (
-    <div className="toast" role="alert">
-      <span>{message}</span>
-      <button onClick={onDismiss} aria-label="Dismiss">
-        ×
-      </button>
+    <div className="category-editor">
+      {props.suggestion && !edited && (
+        <button onClick={() => save(props.suggestion!)} disabled={saving || gone}>
+          {saving ? "Saving…" : "Accept"}
+        </button>
+      )}
+      <select
+        className={`category-select ${value ? "" : "uncategorized"}`}
+        value={value ?? ""}
+        disabled={saving || gone}
+        aria-label="Category"
+        onChange={(e) => pick(e.target.value || null)}
+      >
+        <option value="">Uncategorized</option>
+        {value && !options.includes(value) && <option value={value}>{value}</option>}
+        {options.map((c) => (
+          <option key={c} value={c}>
+            {c}
+          </option>
+        ))}
+      </select>
+      {edited && (
+        <>
+          <button className="primary" onClick={() => save(draft!)} disabled={saving}>
+            {saving ? "Updating…" : "Update"}
+          </button>
+          <button onClick={() => pick(txn.category)} disabled={saving}>
+            Cancel
+          </button>
+        </>
+      )}
+      {status.kind === "saved" && <span className="saved">Updated</span>}
+      {status.kind === "error" && (
+        <span className="update-error" role="alert">
+          {status.message}
+        </span>
+      )}
+      {gone && (
+        <span className="update-error" role="alert">
+          This transaction was deleted in Ledgerly. Reload to remove it.
+        </span>
+      )}
     </div>
   );
 }

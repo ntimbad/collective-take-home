@@ -8,6 +8,8 @@ DEBUG = True
 ALLOWED_HOSTS = ["*"]
 
 VENDOR_URL = os.environ.get("VENDOR_URL", "http://vendor:8080")
+# Tier 3 of the category suggester (plan 4). Off by default: it costs money and sends merchant data out.
+SUGGEST_LLM_ENABLED = os.environ.get("SUGGEST_LLM_ENABLED", "false").lower() == "true"
 
 INSTALLED_APPS = [
     "django.contrib.contenttypes",
