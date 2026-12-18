@@ -29,11 +29,12 @@ Plan 0.
 
 Response: `{results, next_cursor, last_synced_at, stale}`. Errors use the vendor's shape, `{"error": {"code", "message"}}`, so the API has one error format.
 
-**UI** (`web/src/pages/Transactions.tsx`, `web/src/api.ts`, simple routing in `App.tsx`):
+**UI** (`web/src/pages/Transactions.tsx`, `web/src/api.ts`, `web/src/styles.css`; `App.tsx` renders the page, and plan 2 adds a nav):
 - Table columns: date, merchant, description, category, status, amount.
 - Debits and credits differ by sign **and** color, not color alone.
 - Pending rows get a badge, and uncategorized rows show a distinct chip.
-- Filters: a category select that includes Uncategorized, from and to dates, and a Clear button. All filters live in the URL.
+- Filters: a category select that includes Uncategorized, from and to dates, and a Clear button. All filters live in the URL (back/forward restores them).
+- A "Load more" button follows `next_cursor`.
 - States: loading, empty ("No transactions match these filters" with a Clear button), error with retry, and a stale banner.
 - Money is formatted from cents with `Intl.NumberFormat`. Plain CSS, no UI library.
 
