@@ -7,7 +7,42 @@ _TODO_
 _TODO: the problem, why it matters, how I'd know it worked._
 
 ## Where AI helped, and where it was wrong
-_TODO: keep real examples as we go._
+
+AI wrote most of the first plans and code quickly. The places where I had to step in are the parts I'd most want to talk about.
+
+### 1. The AI picked the sync design without asking whether it scales
+**What the AI did:** the plan mirrored Ledgerly into Postgres with a full crawl on every sync and a lazy refresh every 60s. It listed incremental sync only as an "out of scope" next step. The scale question appeared as a single line in an interview-prep file, not as a design risk. When I asked what "cache" meant here, the AI explained the design without mentioning what it costs.
+
+**What I did:** I asked what happens with millions of members. Each sync re-downloads a member's whole history, around 100 requests for 10k transactions. One sync a minute for 1M active members is about 1.7M vendor requests per second. Ledgerly also has no webhooks and no `updated_since` filter, so the fix has to come partly from the vendor.
+
+**Result:** scale is now trade-off #1 below. The full crawl stays because it fits this exercise, and the path forward is written down: webhooks or an incremental feed from the vendor, background workers, per-member scheduling, and a recent-pages hybrid crawl until the vendor offers more.
+
+### 2. "A complete crawl makes it safe to delete" was wrong
+**What the AI did:** the sync deleted any local row that a complete crawl didn't return. It treated "the crawl finished without errors" as proof that a missing row had been deleted at Ledgerly.
+
+**Why that's wrong:** Ledgerly's cursor is a plain offset (`vendor/server.py`). If a row is deleted mid-crawl, later rows shift up by one, and the row at the page boundary gets skipped. The crawl still finishes cleanly, so we'd delete a real transaction from the member's list and summary.
+
+**What I did:** the AI first suggested waiting for a row to miss two syncs in a row, and called the problem a nice-to-have because the row comes back on the next sync. I pushed for confirming each missing row with `GET /v1/transactions/{id}` before deleting:
+- `404` means delete it.
+- `200` means the crawl skipped it, so keep it and refresh it.
+- Any other error means we're unsure, so keep it.
+
+That's correct immediately, and it usually costs nothing extra, because normally nothing is missing. "A transaction briefly disappears" isn't acceptable in a money app.
+
+### 3. Questioning whether rows really change found the offset cursor
+**What the AI did:** the plan assumed the cursor was an offset and that rows change, without checking either.
+
+**What I did:** I asked whether rows really change and what the contract says. The contract does promise it: pending rows post under the same `id`, and `updated_at` changes. Reading `vendor/server.py` then confirmed the offset cursor, which is what exposed #2. It also showed the mock never actually switches a row from pending to posted. We plan for that anyway because the contract promises it.
+
+### 4. Mocked tests were hiding the most important assumption
+**What the AI did:** every sync test mocked `vendor.get` and assumed a real HTTP 404 becomes `not_found`. If that mapping were wrong, sync would never delete anything, and every test would still pass.
+
+**What I did:** I asked whether the missing-row path and the `GET` were really covered. That led to tests for the HTTP-to-error mapping in `vendor.py` (404 is `not_found`; 500, unreachable and timeout are not), plus mixed-result and failure cases for the confirmation step.
+
+### 5. Cutting issues that only exist because Ledgerly is a mock
+**What the AI did:** it listed "Ledgerly keeps state in memory, so a restart wipes recategorizations" as the second-biggest discussion point, and put it in the plans.
+
+**What I did:** I cut it. Ledgerly stands in for a real vendor, so its in-memory store isn't a product problem. Raising it would spend interview time on the test harness instead of the product. That's now a rule for writing plans in `CLAUDE.md`.
 
 ## What I'd do with another day
 _TODO_
