@@ -4,6 +4,7 @@ import { navigate } from "./nav";
 import { Categorize } from "./pages/Categorize";
 import { Summary } from "./pages/Summary";
 import { Transactions } from "./pages/Transactions";
+import { RefreshButton } from "./refresh";
 import "./styles.css";
 
 const ROUTES = [
@@ -15,6 +16,8 @@ const ROUTES = [
 export function App() {
   const [href, setHref] = useState(window.location.href);
   const [todoCount, setTodoCount] = useState<number | null>(null);
+  // Bumped after a successful Refresh, so the page refetches and the badge recounts.
+  const [syncCount, setSyncCount] = useState(0);
 
   useEffect(() => {
     const onPop = () => setHref(window.location.href);
@@ -22,13 +25,13 @@ export function App() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
-  // The badge refreshes on every navigation and after any category change.
+  // The badge refreshes on every navigation, after any category change, and after a Refresh.
   useEffect(() => {
     const refresh = () => getReviewCount().then((r) => setTodoCount(r.count), () => setTodoCount(null));
     refresh();
     window.addEventListener(CATEGORY_CHANGED, refresh);
     return () => window.removeEventListener(CATEGORY_CHANGED, refresh);
-  }, [href]);
+  }, [href, syncCount]);
 
   const route = ROUTES.find((r) => r.path === new URL(href).pathname) ?? ROUTES[0];
   const Page = route.page;
@@ -58,11 +61,12 @@ export function App() {
               </a>
             ))}
           </nav>
+          <RefreshButton onSynced={() => setSyncCount((n) => n + 1)} />
         </div>
       </header>
       <main>
-        {/* key: remount on every navigation so the page re-reads its params from the URL */}
-        <Page key={href} />
+        {/* key: remount on every navigation (to re-read URL params) and after a Refresh (to refetch) */}
+        <Page key={`${href}#${syncCount}`} />
       </main>
     </>
   );

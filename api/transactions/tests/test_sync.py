@@ -1,6 +1,7 @@
 from datetime import timedelta
 from unittest import mock
 
+from django.db import connection
 from django.test import TestCase
 from django.utils import timezone
 
@@ -26,13 +27,28 @@ def patch_get(result=None, exc=None):
     return mock.patch.object(vendor, "get", side_effect=exc, return_value=result)
 
 
+class HeldSyncLock:
+    """Holds the sync lock from a second DB connection, as a sync running in another request would."""
+
+    def __enter__(self):
+        self.other = connection.copy()
+        with self.other.cursor() as c:
+            c.execute("SELECT pg_advisory_lock(%s)", [sync.SYNC_LOCK_KEY])
+        return self
+
+    def __exit__(self, *exc):
+        with self.other.cursor() as c:
+            c.execute("SELECT pg_advisory_unlock(%s)", [sync.SYNC_LOCK_KEY])
+        self.other.close()
+
+
 class SyncTests(TestCase):
     def test_upsert_is_idempotent(self):
         with patch_list([row(1), row(2)]):
             first = sync.sync_transactions()
             second = sync.sync_transactions()
         self.assertEqual(first, {"upserted": 2, "deleted": 0, "seen": 2})
-        self.assertEqual(second["deleted"], 0)
+        self.assertEqual(second, {"upserted": 0, "deleted": 0, "seen": 2})
         self.assertEqual(Transaction.objects.count(), 2)
 
     def test_upsert_updates_changed_fields(self):
@@ -161,6 +177,50 @@ class SyncTests(TestCase):
             result = sync.sync_transactions()
         self.assertEqual(result["upserted"], 2)
         self.assertEqual(Transaction.objects.count(), 2)
+
+    def test_unchanged_sync_writes_nothing(self):
+        with patch_list([row(1), row(2)]):
+            sync.sync_transactions()
+        before = dict(Transaction.objects.values_list("id", "synced_at"))
+        with patch_list([row(1), row(2, category="")]):  # "" normalizes to the NULL we already have
+            result = sync.sync_transactions()
+        self.assertEqual(result["upserted"], 0)
+        self.assertEqual(dict(Transaction.objects.values_list("id", "synced_at")), before)
+
+    def test_writes_only_the_changed_row(self):
+        with patch_list([row(1), row(2), row(3)]):
+            sync.sync_transactions()
+        with patch_list([row(1), row(2, merchant="Figma"), row(3)]):
+            result = sync.sync_transactions()
+        self.assertEqual(result["upserted"], 1)
+        self.assertEqual(Transaction.objects.get(id="txn_000002").merchant, "Figma")
+
+    def test_change_with_same_updated_at_is_still_applied(self):
+        # We compare content, not just updated_at, so a vendor that forgets to bump it can't hide a change.
+        with patch_list([row(1, category="meals")]):
+            sync.sync_transactions()
+        with patch_list([row(1, category="travel")]):  # same updated_at as before
+            result = sync.sync_transactions()
+        self.assertEqual(result["upserted"], 1)
+        self.assertEqual(Transaction.objects.get(id="txn_000001").category, "travel")
+
+    def test_ensure_fresh_skips_crawl_while_another_sync_runs(self):
+        with patch_list([row(1)]):
+            sync.sync_transactions()
+        SyncState.objects.update(last_synced_at=timezone.now() - timedelta(minutes=5))  # make it stale
+        with HeldSyncLock(), patch_list([row(1), row(2)]) as m:
+            self.assertIsNone(sync.sync_transactions(wait=False))
+            status = sync.ensure_fresh()
+        m.assert_not_called()
+        self.assertEqual(Transaction.objects.count(), 1)  # served the cache
+        self.assertIsNotNone(status["last_synced_at"])
+
+    def test_queued_sync_skips_crawl_if_cache_turned_fresh(self):
+        with patch_list([row(1)]):
+            sync.sync_transactions()
+        with patch_list([row(1)]) as m:
+            self.assertIsNone(sync.sync_transactions(if_stale=True))
+        m.assert_not_called()
 
     def test_ensure_fresh_survives_vendor_down_and_serves_cache(self):
         with patch_list([row(1)]):

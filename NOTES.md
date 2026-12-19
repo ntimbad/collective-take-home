@@ -1,7 +1,34 @@
 # Notes
 
 ## What I built, and the decisions I made
-_TODO_
+
+A Django and Postgres API with a React app, all started by `docker compose up --build`. Each feature has a plan in `plans/`.
+
+| # | Feature | What the member gets |
+|---|---|---|
+| 0 | **Sync** | A copy of Ledgerly's data in Postgres, so filters and totals are fast and the app still works when Ledgerly is down (stale banner, "last synced"). |
+| 1 | **Transactions** | Filter by category (including Uncategorized), date range and status. Filters live in the URL. Paging uses a stable keyset cursor. |
+| 2 | **Monthly summary** | Spend, income, net and spend by category. Each bar links to the matching transactions. It opens on the latest month with data. |
+| 3 | **Recategorize** | An inline dropdown with explicit Update and Cancel. Saved to Ledgerly first, then the local row is updated from Ledgerly's reply. |
+| 4 | **To categorize** | Every uncategorized row in one list, each with a suggested category and the reason. See below. |
+
+**Data and sync**
+- **Ledgerly is the source of truth.** Our table is a cache that can be rebuilt. Writes go to Ledgerly first, and we only store what it confirms.
+- **A full crawl on every sync**, because Ledgerly has no webhooks or change feed. It doesn't scale (trade-off #1).
+- **Deletes are confirmed one at a time** with `GET /v1/transactions/{id}`, because the offset cursor can skip rows (trade-off #2).
+- **Sync can't undo a recategorize.** It skips rows we wrote locally after the crawl started.
+- **Integer cents and the member's local date** everywhere, with no float and no timezone conversion.
+
+**Money rules**
+- **Only `income` credits are income.** A refund reduces its category's spend. A credit with no category goes to review (trade-off #3).
+- **A debit can't be marked `income`.** The API, the dropdown and the suggester all block it.
+- **Pending rows are counted and flagged**, because leaving them out understates spend (trade-off #4).
+- **`other` is a choice and `null` means nobody has looked.** We own the category list and validate writes, because Ledgerly accepts any string (trade-off #6).
+
+**Experience**
+- **Nothing changes on screen until Ledgerly confirms.** A failed save keeps the member's choice and says so, and Update retries.
+- **A recategorized row stays put** until the next load, even if it no longer matches the filter, so it doesn't vanish mid-click.
+- **Every page has loading, empty, error and stale states**, and debits and credits differ by sign as well as color.
 
 ## My idea (#4): a "To categorize" list with category suggestions
 
@@ -74,7 +101,15 @@ That's correct immediately, and it usually costs nothing extra, because normally
 **And the AI's first fix was wrong too.** It first compared `updated_at` ("keep ours if it's newer"). During plan 4 testing, a row was stuck on a category Ledgerly no longer had. The mock had restarted with older seed timestamps, so sync kept the stale local copy forever. A real vendor's clock shouldn't go backwards, but a fix that never heals if it does is the wrong fix. The current rule targets exactly the race, and a test now recategorizes in the middle of a crawl instead of faking it with timestamps.
 
 ## What I'd do with another day
-_TODO_
+
+In priority order:
+
+1. **Multiple members and auth.** Per-member vendor credentials, sync scoped to each member, and strict data isolation (trade-off #7). This is the biggest gap for a real product.
+2. **Move sync out of requests.** Background workers, per-member scheduling instead of a 60s timer, and rate limiting with backoff. Crawl recent pages often and run a full crawl nightly. Ask Ledgerly for webhooks and a change feed (trade-off #1).
+3. **Keep the member's category when a row posts.** If a row goes from pending to posted and loses a category we set, write it back. If the bank posts under a new `id`, match on merchant, amount and date to carry the category over (trade-off #9).
+4. **Measure the suggestions.** Log Accept and override for each tier, so we can track the metrics above. Add bulk accept ("Accept all 12 Figma suggestions") and undo.
+5. **UI tests.** The backend is well tested, but the frontend has none. Add a few end-to-end tests: filter, recategorize, see the summary change, clear "To categorize".
+6. **Build on clean categories.** Business vs. personal tagging, a quarterly estimated-tax set-aside, and a CSV export for an accountant.
 
 ---
 
@@ -98,6 +133,8 @@ _TODO_
 3. **Schedule per member:** sync on webhook, on activity, or nightly, not on a fixed 60s timer.
 4. Add **rate limiting and backoff** against the vendor.
 5. Until the vendor adds those, use a **hybrid crawl**: crawl the recent pages often, since new and pending rows land there, and run a full crawl nightly. The cost is that edits to old rows show up late.
+
+**Already done to cut the work around the crawl:** a sync writes and locks only rows that changed, only one sync runs at a time (a Postgres advisory lock), and the crawl reuses one connection. None of this reduces vendor requests, which only the steps above can do.
 
 **What stays the same at scale:** reads come from our database, writes go to the vendor first, the vendor is the source of truth, and the app falls back to stale data when the vendor is down.
 

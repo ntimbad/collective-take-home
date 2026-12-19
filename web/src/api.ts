@@ -41,7 +41,21 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const err = body?.error ?? { code: "network", message: "Can't reach the server." };
     throw new ApiError(res.status, err.code, err.message);
   }
+  if (body && typeof body === "object" && "last_synced_at" in body) {
+    window.dispatchEvent(new CustomEvent(SYNCED, { detail: body.last_synced_at }));
+  }
   return body as T;
+}
+
+/** Fired whenever a response says when we last synced, so the Refresh button can show it. */
+export const SYNCED = "synced";
+
+/** Full sync with Ledgerly now. 502 means Ledgerly failed and nothing changed. */
+export function syncNow() {
+  return request<{ upserted: number; deleted: number; seen: number; last_synced_at: string | null; stale: boolean }>(
+    "/api/sync",
+    { method: "POST" },
+  );
 }
 
 export function listTransactions(filters: Filters, cursor?: string | null) {

@@ -1,8 +1,8 @@
 """The only module that talks to Ledgerly."""
 
+import http.client
 import json
-import urllib.error
-import urllib.request
+from urllib.parse import quote, urlsplit
 
 from django.conf import settings
 
@@ -22,39 +22,57 @@ class VendorError(Exception):
         return self.status == 404
 
 
-def _request(method: str, path: str, body: dict | None = None) -> dict:
+def _connect() -> http.client.HTTPConnection:
+    url = urlsplit(settings.VENDOR_URL)
+    cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    return cls(url.hostname, url.port, timeout=TIMEOUT)
+
+
+def _request(method: str, path: str, body: dict | None = None, conn: http.client.HTTPConnection | None = None):
+    """One vendor call. Pass `conn` to reuse a connection (keep-alive); otherwise one is opened and closed.
+    If the server closes the connection, http.client reopens it on the next request."""
+    own = conn is None
+    conn = conn or _connect()
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(
-        f"{settings.VENDOR_URL}{path}",
-        data=data,
-        method=method,
-        headers={"Content-Type": "application/json"},
-    )
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            return json.loads(resp.read() or b"null")
-    except urllib.error.HTTPError as e:
-        try:
-            err = json.loads(e.read())["error"]
-            raise VendorError(e.code, err.get("code", "vendor_error"), err.get("message", "")) from e
-        except (ValueError, KeyError, TypeError):
-            raise VendorError(e.code, "vendor_error", f"Vendor returned {e.code}.") from e
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        conn.request(method, path, body=data, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read()
+    except (OSError, http.client.HTTPException) as e:  # refused, DNS, timeout, dropped connection
+        conn.close()
         raise VendorError(None, "vendor_unavailable", f"Vendor unreachable: {e}") from e
+    finally:
+        if own:
+            conn.close()
+    if resp.status >= 400:
+        try:
+            err = json.loads(raw)["error"]
+            code, message = err.get("code", "vendor_error"), err.get("message", "")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            code, message = "vendor_error", f"Vendor returned {resp.status}."
+        raise VendorError(resp.status, code, message)
+    try:
+        return json.loads(raw or b"null")
+    except ValueError as e:
+        raise VendorError(None, "vendor_unavailable", f"Vendor sent invalid JSON: {e}") from e
 
 
 def list_all() -> list[dict]:
-    """Crawl every page. Raises VendorError if any page fails (never returns a partial list)."""
+    """Crawl every page over one connection. Raises VendorError if any page fails (never returns a partial list)."""
     rows, cursor = [], None
-    while True:
-        path = f"/v1/transactions?limit={PAGE_SIZE}"
-        if cursor:
-            path += f"&cursor={cursor}"
-        page = _request("GET", path)
-        rows.extend(page["data"])
-        cursor = page.get("next_cursor")
-        if not cursor:
-            return rows
+    conn = _connect()
+    try:
+        while True:
+            path = f"/v1/transactions?limit={PAGE_SIZE}"
+            if cursor:
+                path += f"&cursor={quote(cursor, safe='')}"
+            page = _request("GET", path, conn=conn)
+            rows.extend(page["data"])
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return rows
+    finally:
+        conn.close()
 
 
 def health() -> str:
