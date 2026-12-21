@@ -83,7 +83,9 @@ def filter_transactions(params: dict):
 
     if params.get("cursor"):
         posted, txn_id = decode_cursor(params["cursor"])
-        qs = qs.filter(Q(posted_on__lt=posted) | Q(posted_on=posted, id__lt=txn_id))
+        # The first condition is redundant, but Postgres can't start an index scan from an OR. With it, a deep
+        # page starts at the cursor's day instead of walking down from the newest row.
+        qs = qs.filter(posted_on__lte=posted).filter(Q(posted_on__lt=posted) | Q(posted_on=posted, id__lt=txn_id))
     return qs
 
 

@@ -204,10 +204,10 @@ Two things depend on it:
 
 I'd ask the vendor which date it is, what it holds for pending rows, and whether they can add `created_at`.
 
-### 11. Our list cursor doesn't let Postgres skip ahead
-`GET /api/transactions` pages with a keyset cursor on `(posted_on, id)`, so results are correct when rows are added or deleted. But the condition is written as `posted_on < p OR (posted_on = p AND id < x)`, and Postgres can't start the index scan at the cursor from an `OR`. It walks from the newest row and throws rows away, which is what an offset does.
+### 11. Our list cursor didn't let Postgres skip ahead (fixed)
+`GET /api/transactions` pages with a keyset cursor on `(posted_on, id)`, so results are correct when rows are added or deleted. But the condition was first written as `posted_on < p OR (posted_on = p AND id < x)`, and Postgres can't start the index scan at the cursor from an `OR`. It walked from the newest row and threw rows away, which is what an offset does.
 
-On a 1M-row copy, one deep page took 133 ms and discarded 793,000 rows. Adding `posted_on <= p` lets the scan start at the cursor's day: 0.085 ms, discarding 200 rows. It's a one-line fix I measured but haven't made. The first page is fast either way, so it never shows with demo data.
+On a 1M-row copy, one deep page took 133 ms and discarded 793,000 rows. Adding `posted_on <= p` lets the scan start at the cursor's day: 0.085 ms, discarding 200 rows. The first page is fast either way, so it never shows with demo data. A test now checks the query plan, because the results are the same with or without the fix.
 
 ### 12. LLM suggestions run inside the request, one row at a time
 With `SUGGEST_LLM_ENABLED=true`, `GET /api/review` asks the LLM for each row that the cheaper tiers couldn't suggest for, one after another, each with a 10s timeout. A long list could take minutes to load. It's off by default, so the demo never hits it.

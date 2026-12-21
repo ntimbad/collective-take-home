@@ -75,7 +75,7 @@ Filter by category (including Uncategorized), date range and status. Page throug
 | Unknown category or bad date returns **400** | A typo shouldn't look like "no results". |
 | Each row carries `signed_amount_cents` | The client never guesses the sign. Debits and credits differ by sign **and** color. |
 
-**Callout:** the cursor is correct but not yet index-friendly. Its `OR` condition makes Postgres walk from the newest row: 133 ms for a deep page on 1M rows. Adding `posted_on <= p` brings it to 0.085 ms. Measured, not yet shipped.
+**Callout:** the cursor was correct but not index-friendly. Its `OR` condition made Postgres walk from the newest row: 133 ms for a deep page on 1M rows. Adding `posted_on <= p` brought it to 0.085 ms, and a test checks the query plan.
 
 ---
 

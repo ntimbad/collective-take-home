@@ -46,6 +46,7 @@ A member sees all their transactions and narrows them by category and date range
 | `limit`, `cursor` | Default limit 50, max 100. The cursor is the last row's `(posted_on, id)`, base64-encoded, so its format can change without breaking clients. |
 
 - **Order:** `posted_on` descending, then `id` descending, so same-day rows keep a fixed order.
+- **Deep pages:** the cursor filter is `posted_on <= p AND (posted_on < p OR (posted_on = p AND id < x))`. The first part is redundant, but Postgres can't start an index scan from an `OR`. On a 1M-row copy it took one deep page from 133 ms (793,000 rows discarded) to 0.085 ms (200 discarded).
 - **Next page:** we fetch `limit + 1` rows to know whether there's more, so no `COUNT`.
 - **Response:** `{results, next_cursor, last_synced_at, stale}`.
 - **Errors** use the vendor's shape, `{"error": {"code", "message"}}`, so the API has one error format.
@@ -69,13 +70,13 @@ A member sees all their transactions and narrows them by category and date range
 | Filters match nothing | Empty state with a Clear button. |
 
 ## Known limits
-- **The cursor condition isn't index-friendly.** It's written as `posted_on < p OR (posted_on = p AND id < x)`, so Postgres walks the index from the newest row to reach a deep page. On a 1M-row copy, one deep page took 133 ms and discarded 793,000 rows. Adding `posted_on <= p` lets it start at the cursor's day: 0.085 ms, discarding 200 rows.
 - **A pending row whose `posted_on` changes while someone is paging** can move behind the cursor and be missed until the next load.
 
 ## Done when
 - No params: rows in the order `000001, 000002, 000003, 000005, 000004`.
 - `?category=software` returns `000003` and `000005`. `?category=uncategorized` returns only `000004`.
 - `?from=2026-10-14&to=2026-10-21` returns `000003`, `000004` and `000005` (bounds are inclusive).
+- The query plan for a cursor page has `Index Cond: (posted_on <= ...)`, so it starts at the cursor's day.
 - `?from=bad`, `from > to` and `?category=nonsense` each return 400 with the error shape.
 - `limit=2` returns 2 rows and a `next_cursor`. Following the cursors returns every row once, with no overlap or gaps.
 - In the UI, a filter change updates both the table and the URL, and a reload keeps the filters. The empty, loading, error and stale states can each be triggered (stop the vendor, or filter to nothing).

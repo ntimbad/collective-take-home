@@ -1,3 +1,4 @@
+from django.db import connection
 from django.test import TestCase
 
 from transactions import queries
@@ -92,6 +93,15 @@ class ListTests(TestCase):
         body = self.get(category="software", limit=1, cursor=body["next_cursor"]).json()
         self.assertEqual([r["id"] for r in body["results"]], ["txn_000005"])
         self.assertIsNone(body["next_cursor"])
+
+    def test_cursor_page_starts_at_the_cursor_in_the_index(self):
+        """Without a bound Postgres can seek to, a deep page walks the index from the newest row."""
+        cursor = queries.encode_cursor(Transaction.objects.get(id="txn_000003"))
+        with connection.cursor() as c:
+            c.execute("SET LOCAL enable_seqscan = off")  # with 5 rows it would never pick the index
+            c.execute("SET LOCAL enable_bitmapscan = off")
+        plan = queries.filter_transactions({"cursor": cursor}).explain()
+        self.assertRegex(plan, r"Index Cond: \(posted_on <= '2026-10-21'::date\)")
 
     def test_filter_function_directly(self):
         self.assertEqual(queries.filter_transactions({"category": "uncategorized"}).count(), 1)
