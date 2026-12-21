@@ -2,7 +2,7 @@
 
 ## What I built, and the decisions I made
 
-A Django and Postgres API with a React app, all started by `docker compose up --build`. Each feature has a plan in `plans/`.
+A Django and Postgres API with a React app, all started by `docker compose up --build`. Each feature has a design spec in `docs/superpowers/specs/`. In reading order: `sync`, `transactions-page`, `monthly-summary`, `recategorize`, `to-categorize`.
 
 | # | Feature | What the member gets |
 |---|---|---|
@@ -62,7 +62,7 @@ AI wrote most of the first plans and code quickly. The places where I had to ste
 
 **What I did:** I asked what happens with millions of members. Each sync re-downloads a member's whole history, around 100 requests for 10k transactions. One sync a minute for 1M active members is about 1.7M vendor requests per second. Ledgerly also has no webhooks and no `updated_since` filter, so the fix has to come partly from the vendor.
 
-**Result:** scale is now trade-off #1 below. The full crawl stays because it fits this exercise, and the path forward is written down: webhooks or an incremental feed from the vendor, background workers, per-member scheduling, and a recent-pages hybrid crawl until the vendor offers more.
+**Result:** scale is now trade-off #1 below. The full crawl stays because it fits this exercise, and the path forward is written down: webhooks or an incremental feed from the vendor, background workers, per-member scheduling, and, for established accounts only, a recent-pages hybrid crawl until the vendor offers more (see #7).
 
 ### 2. "A complete crawl makes it safe to delete" was wrong
 **What the AI did:** the sync deleted any local row that a complete crawl didn't return. It treated "the crawl finished without errors" as proof that a missing row had been deleted at Ledgerly.
@@ -89,7 +89,7 @@ That's correct immediately, and it usually costs nothing extra, because normally
 ### 5. Cutting issues that only exist because Ledgerly is a mock
 **What the AI did:** it listed "Ledgerly keeps state in memory, so a restart wipes recategorizations" as the second-biggest discussion point, and put it in the plans.
 
-**What I did:** I cut it. Ledgerly stands in for a real vendor, so its in-memory store isn't a product problem. Raising it would spend interview time on the test harness instead of the product. That's now a rule for writing plans in `CLAUDE.md`.
+**What I did:** I cut it. Ledgerly stands in for a real vendor, so its in-memory store isn't a product problem. Raising it would spend interview time on the test harness instead of the product. That's now a rule for writing specs in `CLAUDE.md`.
 
 ### 6. A sync could quietly undo a recategorize
 **What the AI did:** it built recategorize (vendor first, then the local row from the vendor's response) and said the change "shows up everywhere". It didn't check how that interacts with sync.
@@ -98,14 +98,21 @@ That's correct immediately, and it usually costs nothing extra, because normally
 
 **Result:** sync now locks the rows it's about to write and skips any we wrote locally after the crawl started. A `PUT` that arrives during that write waits for the lock, then saves on top. I also raised an open question for the vendor (trade-off #9).
 
-**And the AI's first fix was wrong too.** It first compared `updated_at` ("keep ours if it's newer"). During plan 4 testing, a row was stuck on a category Ledgerly no longer had. The mock had restarted with older seed timestamps, so sync kept the stale local copy forever. A real vendor's clock shouldn't go backwards, but a fix that never heals if it does is the wrong fix. The current rule targets exactly the race, and a test now recategorizes in the middle of a crawl instead of faking it with timestamps.
+**And the AI's first fix was wrong too.** It first compared `updated_at` ("keep ours if it's newer"). While testing the "To categorize" page, a row was stuck on a category Ledgerly no longer had. The mock had restarted with older seed timestamps, so sync kept the stale local copy forever. A real vendor's clock shouldn't go backwards, but a fix that never heals if it does is the wrong fix. The current rule targets exactly the race, and a test now recategorizes in the middle of a crawl instead of faking it with timestamps.
+
+### 7. The hybrid crawl assumed rows arrive in date order
+**What the AI did:** to cut vendor load, it proposed crawling only the recent pages often, "since new and pending rows land there", plus a full crawl nightly. It then suggested a 14-day window for "recent".
+
+**What I did:** I pointed out that `posted_on` can be in the past for a row that arrives today, for example when a new member connects an account and their history comes in reverse order. Ledgerly sorts by `posted_on`, not by arrival, so those rows land deep in the list where a recent-pages crawl never looks. The contract doesn't even say which date `posted_on` is (purchase or settlement), and there's no `created_at`.
+
+**Result:** the hybrid crawl is now described as a cost trade-off for established accounts, not a correctness fix. New members and new accounts get full crawls, and only a vendor change feed or webhooks closes the gap (trade-off #1).
 
 ## What I'd do with another day
 
 In priority order:
 
 1. **Multiple members and auth.** Per-member vendor credentials, sync scoped to each member, and strict data isolation (trade-off #7). This is the biggest gap for a real product.
-2. **Move sync out of requests.** Background workers, per-member scheduling instead of a 60s timer, and rate limiting with backoff. Crawl recent pages often and run a full crawl nightly. Ask Ledgerly for webhooks and a change feed (trade-off #1).
+2. **Move sync out of requests.** Background workers, per-member scheduling instead of a 60s timer, and rate limiting with backoff. For established accounts, crawl the first pages often and run a full crawl nightly; new members and new accounts get full crawls, because their history arrives in any date order. Ask Ledgerly for webhooks and a change feed (trade-off #1).
 3. **Keep the member's category when a row posts.** If a row goes from pending to posted and loses a category we set, write it back. If the bank posts under a new `id`, match on merchant, amount and date to carry the category over (trade-off #9).
 4. **Measure the suggestions.** Log Accept and override for each tier, so we can track the metrics above. Add bulk accept ("Accept all 12 Figma suggestions") and undo.
 5. **UI tests.** The backend is well tested, but the frontend has none. Add a few end-to-end tests: filter, recategorize, see the summary change, clear "To categorize".
@@ -132,7 +139,12 @@ In priority order:
 2. Move sync into **background workers** (a queue), never inside a request.
 3. **Schedule per member:** sync on webhook, on activity, or nightly, not on a fixed 60s timer.
 4. Add **rate limiting and backoff** against the vendor.
-5. Until the vendor adds those, use a **hybrid crawl**: crawl the recent pages often, since new and pending rows land there, and run a full crawl nightly. The cost is that edits to old rows show up late.
+5. Until the vendor adds those, a **hybrid crawl** for established accounts: crawl the first pages often and run a full crawl nightly. It cuts vendor load, but it isn't correct on its own. The list is sorted by `posted_on`, not by when a row arrived, so anything that arrives dated in the past lands deep in the list and waits for the nightly crawl:
+   - **Onboarding or a newly connected account**, where months of history arrive at once or in any order.
+   - **Late or corrected bank rows** with an old `posted_on`.
+   - **Edits and deletes on old rows.**
+
+   So new members and new accounts get full crawls until several in a row find nothing new in old dates, Refresh always does a full crawl, and a nightly crawl that finds many old rows puts that member back on full crawls. Between full crawls, nothing in the contract tells us an old row arrived, so only a change feed or webhooks from the vendor closes the gap.
 
 **Already done to cut the work around the crawl:** a sync writes and locks only rows that changed, only one sync runs at a time (a Postgres advisory lock), and the crawl reuses one connection. None of this reduces vendor requests, which only the steps above can do.
 
@@ -182,3 +194,22 @@ The contract says a pending row "can later post with the same `id`", but not whe
 A related case: a bank could drop the pending row and post a new one under a different `id`. Sync handles that correctly (the old row's `GET` returns 404, so it's deleted, and the new row is inserted), but the category is lost. Matching on merchant, amount and date could carry it over.
 
 The mock never moves a row from pending to posted, so none of this shows up in the demo.
+
+### 10. Which date is `posted_on`?
+The contract only says "`YYYY-MM-DD`, the member's local date". It doesn't say whether that's the purchase date or the date the bank settled it, or what it holds while a row is pending. It isn't when Ledgerly received the row: the creator supplies it, so a row created today can be dated in March. There's no `created_at`.
+
+Two things depend on it:
+- **The monthly summary groups by `posted_on`.** A purchase on Oct 31 that settles Nov 2 could count in either month, and a pending row's date may move when it posts.
+- **Sync can't use it to find new rows** (see #1 and AI-wrong #7).
+
+I'd ask the vendor which date it is, what it holds for pending rows, and whether they can add `created_at`.
+
+### 11. Our list cursor doesn't let Postgres skip ahead
+`GET /api/transactions` pages with a keyset cursor on `(posted_on, id)`, so results are correct when rows are added or deleted. But the condition is written as `posted_on < p OR (posted_on = p AND id < x)`, and Postgres can't start the index scan at the cursor from an `OR`. It walks from the newest row and throws rows away, which is what an offset does.
+
+On a 1M-row copy, one deep page took 133 ms and discarded 793,000 rows. Adding `posted_on <= p` lets the scan start at the cursor's day: 0.085 ms, discarding 200 rows. It's a one-line fix I measured but haven't made. The first page is fast either way, so it never shows with demo data.
+
+### 12. LLM suggestions run inside the request, one row at a time
+With `SUGGEST_LLM_ENABLED=true`, `GET /api/review` asks the LLM for each row that the cheaper tiers couldn't suggest for, one after another, each with a 10s timeout. A long list could take minutes to load. It's off by default, so the demo never hits it.
+
+The fix is to compute suggestions in a background job when a row arrives, store them per transaction, and have the page read the stored ones.

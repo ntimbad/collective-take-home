@@ -16,3 +16,18 @@ docker compose up --build
 On Windows, ask your AI assistant to adapt any command for PowerShell.
 
 Run Django commands: `docker compose exec api python manage.py <command>`.
+
+## Shortcuts (`just`)
+
+With [just](https://github.com/casey/just) installed, run `just` to list the recipes. The main ones:
+
+| Recipe | What |
+|---|---|
+| `just run` / `just up` | Build and start the stack (foreground / background) |
+| `just test` | Django unit tests (`just test transactions.tests.test_list` to narrow) |
+| `just check` | Unit tests plus the web type-check |
+| `just seed 120` | Insert 120 fake transactions into Ledgerly and sync them (`scripts/generate_transactions.py`) |
+| `just pages` | Fetch the first two pages of `/api/transactions` to show the cursor paging |
+| `just down` / `just reset` | Stop the stack / stop it and delete the Postgres volume |
+
+Seeded rows live only in Ledgerly's memory, so they go away when the vendor container restarts.
