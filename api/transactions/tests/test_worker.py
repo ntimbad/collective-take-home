@@ -15,7 +15,7 @@ def vendor_down():
 
 class WorkerTests(TestCase):
     def run_job(self):
-        jobs.enqueue("refresh")
+        jobs.enqueue("nightly")  # a full crawl, so missing rows are checked
         return worker.run_once()
 
     def version(self):
@@ -67,7 +67,7 @@ class WorkerTests(TestCase):
             self.run_job()
         version = self.version()
 
-        def stall_past_the_lease(on_page=None):
+        def stall_past_the_lease(**crawl_options):
             SyncJob.objects.filter(state="running").update(state="failed", error="another worker gave up on us")
             return [row(1, category="travel"), row(2)]
 
@@ -102,7 +102,7 @@ class MalformedRowTests(TestCase):
     """One bad row from Ledgerly shouldn't stop every other row from syncing."""
 
     def sync(self, rows, logs=True):
-        jobs.enqueue("refresh")
+        jobs.enqueue("nightly")
         with patch_list(rows):
             if not logs:
                 return worker.run_once()

@@ -88,7 +88,7 @@ Merchant normalization: lowercase, strip punctuation and trailing legal suffixes
 ## Done when
 - `normalize("  Blue Bottle Coffee, Inc. ")` equals `normalize("BLUE BOTTLE COFFEE")`.
 - With the seed data, `GET /api/review` includes `txn_000004` with `{category: "travel", source: "rule"}`. Accepting it removes it from the list, and the October summary then shows travel 31275 and uncategorized 0.
-- After categorizing one Figma row, a new uncategorized Figma row (created with a vendor `POST`, then a sync) gets `source: "history"` with a reason that mentions the count.
+- After categorizing one Figma row, a new uncategorized Figma row dated today (created with a vendor `POST`, then a sync) gets `source: "history"` with a reason that mentions the count.
 - With 7 uncategorized rows, `?limit=3` returns pages of 3, 3 and 1 with no overlap, each with `count: 7`. `?limit=0` and `?cursor=!!` return 400.
 - Fake LLM tests: an invalid category returns `None`, a valid one returns `source: "llm"`, and with the flag off the client is never called.
 

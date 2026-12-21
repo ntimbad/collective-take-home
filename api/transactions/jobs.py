@@ -1,7 +1,9 @@
 """The sync queue, in Postgres. Two partial unique indexes on SyncJob do the heavy lifting: at most one job is
 queued (so page loads don't pile up) and at most one is running (so we never crawl Ledgerly twice at once)."""
 
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone as dt_timezone
+
+from django.conf import settings
 
 from django.db import IntegrityError, transaction
 from django.db.models import Max
@@ -15,23 +17,48 @@ STUCK_AFTER = timedelta(seconds=60)  # a due job nobody runs for this long means
 RETRY_BASE = timedelta(seconds=30)
 RETRY_MAX = timedelta(minutes=10)
 KEEP_HISTORY = timedelta(days=7)
+FULL_OVERDUE_AFTER = timedelta(hours=26)  # a missed nightly crawl runs at the next sync
 
 
 class LeaseLost(Exception):
     """The job was taken from us: our lease expired and another worker gave up on us. Write nothing."""
 
 
-def enqueue(reason: str, delay: timedelta = timedelta(0)) -> SyncJob:
-    """Add a job, or return the one already queued. Refresh and startup move a waiting job up to now."""
+def full_crawl_needed(now: datetime) -> bool:
+    """No full crawl has worked in the last 26 hours: the first sync, or the nightly one was missed."""
+    return not SyncJob.objects.filter(mode="full", state="succeeded", finished_at__gt=now - FULL_OVERDUE_AFTER).exists()
+
+
+def enqueue(reason: str, delay: timedelta = timedelta(0), full: bool = False) -> SyncJob:
+    """Add a job, or return the one already queued. Refresh and startup move a waiting job up to now.
+    The nightly job is a full crawl, and so is any job when a full crawl is overdue or `full` is asked for.
+    The rest are recent."""
     while True:
         now = timezone.now()
-        SyncJob.objects.bulk_create([SyncJob(reason=reason, run_at=now + delay)], ignore_conflicts=True)
+        mode = "full" if full or reason == "nightly" or full_crawl_needed(now) else "recent"
+        SyncJob.objects.bulk_create([SyncJob(reason=reason, mode=mode, run_at=now + delay)], ignore_conflicts=True)
         if reason in ("refresh", "startup"):
             SyncJob.objects.filter(state="queued", run_at__gt=now).update(run_at=now, reason=reason)
+        if mode == "full":  # a full crawl covers a recent one, not the other way round
+            SyncJob.objects.filter(state="queued").update(mode="full")
         job = SyncJob.objects.filter(state="queued").first()
         if job:
             return job
         # A worker claimed it between the insert and the read. Its crawl may have started before we asked, so go again.
+
+
+def last_nightly_time(now: datetime) -> datetime:
+    today = datetime.combine(now.date(), time(settings.NIGHTLY_SYNC_HOUR_UTC), tzinfo=dt_timezone.utc)
+    return today if now >= today else today - timedelta(days=1)
+
+
+def enqueue_nightly_if_due() -> SyncJob | None:
+    """The worker calls this each time round. Queues a full crawl once after each nightly hour, unless one (for
+    any reason, such as startup) was already asked for since then. Returns it while it's still queued."""
+    since = last_nightly_time(timezone.now())
+    if SyncJob.objects.filter(mode="full", created_at__gte=since).exists():
+        return SyncJob.objects.filter(state="queued", mode="full").first()
+    return enqueue("nightly")
 
 
 def claim() -> SyncJob | None:
@@ -95,7 +122,7 @@ def fail(job: SyncJob, error: str, retry_in: timedelta | None = None) -> None:
             failed = SyncJob.objects.filter(state="failed", id__gt=last_ok.id if last_ok else 0)
             failures = failed.exclude(reason="refresh").count()
             retry_in = retry_delay(failures)
-        enqueue("retry", retry_in)
+        enqueue("retry", retry_in, full=job.mode == "full")  # a failed full crawl must not come back as recent
 
 
 def status() -> dict:

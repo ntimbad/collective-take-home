@@ -1,7 +1,7 @@
 """Mirror Ledgerly into Postgres."""
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 
 from django.db import transaction
 from django.db.models import F
@@ -11,6 +11,11 @@ from . import categories, jobs, vendor
 from .models import SyncJob, SyncState, Transaction, db_now
 
 log = logging.getLogger(__name__)
+
+# ASSUMPTION, not in the contract: a new row's `posted_on` is the day Ledgerly received it. Then new rows always land
+# at the top of the list (newest first), and a recent crawl only needs the last couple of days. Edits and deletions
+# of older rows wait for the nightly full crawl. A day of slack covers `posted_on` being the member's local date.
+RECENT_DAYS = 2
 
 FIELDS = [
     "account_id", "posted_on", "amount_cents", "direction", "currency",
@@ -128,12 +133,17 @@ def describe(skipped: dict[str, str]) -> str:
     return f"Skipped {len(skipped)} malformed: {first}" + ("; ..." if len(skipped) > 5 else "")
 
 
-def sync_transactions(job: SyncJob | None = None) -> dict:
+def sync_transactions(job: SyncJob | None = None, mode: str = "full") -> dict:
     """Full crawl, confirm unseen rows, then write only what changed and delete in one DB transaction.
     All vendor calls happen before the DB is touched, so a failed crawl changes nothing.
-    With a job, renew its lease as we go and mark it succeeded in the transaction that saves the rows."""
+    With a job, renew its lease as we go and mark it succeeded in the transaction that saves the rows.
+    `mode` is "full", or "recent" for the last RECENT_DAYS only. A job's own mode wins."""
+    mode = job.mode if job else mode
+    cutoff = timezone.now().date() - timedelta(days=RECENT_DAYS) if mode == "recent" else None
     crawl_started = db_now()  # the same clock that stamps synced_at
-    rows = vendor.list_all(on_page=lambda pages: jobs.heartbeat(job, pages=pages) if job else None)
+    rows = vendor.list_all(
+        on_page=lambda pages: jobs.heartbeat(job, pages=pages) if job else None, stop_before=cutoff
+    )
 
     crawled, skipped = parse(rows)
     if len(skipped) > len(rows) / 2:
@@ -141,8 +151,10 @@ def sync_transactions(job: SyncJob | None = None) -> dict:
         raise MalformedRow(f"{len(skipped)} of {len(rows)} rows are unreadable. {describe(skipped)}")
 
     local = {r[0]: r[1:] for r in Transaction.objects.values_list("id", *FIELDS)}
-    # A malformed row was in the crawl, so it isn't missing: keep our last good copy.
-    missing = [i for i in local if i not in crawled and i not in skipped]
+    # A malformed row was in the crawl, so it isn't missing: keep our last good copy. A recent crawl only looked as
+    # far back as the cutoff, so older rows aren't missing either: we just didn't look.
+    in_window = local if cutoff is None else Transaction.objects.filter(posted_on__gte=cutoff).values_list("id", flat=True)
+    missing = [i for i in in_window if i not in crawled and i not in skipped]
     gone, found = confirm_missing(missing, on_check=lambda: jobs.heartbeat(job) if job else None)
     refreshed, also_skipped = parse(found)
     crawled |= refreshed

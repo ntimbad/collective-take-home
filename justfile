@@ -50,9 +50,9 @@ check: test typecheck
 seed count="120" *flags:
     python3 scripts/generate_transactions.py --count {{count}} --vendor {{vendor}} --api {{api}} {{flags}}
 
-# Sync Ledgerly into Postgres now
-sync:
-    python3 scripts/sync_now.py --api {{api}}
+# Sync Ledgerly into Postgres now: the last 2 days, or everything with `just sync --full`
+sync *flags:
+    python3 scripts/sync_now.py --api {{api}} {{flags}}
 
 # Show the API's paging: first page of `limit` rows, then the page after it
 pages limit="50":

@@ -23,7 +23,7 @@ What Ledgerly gives us, and what that forces:
 | Ledgerly | Consequence |
 |---|---|
 | Only `limit` and `cursor`. No filtering, no totals. | We keep a copy and filter and sum in SQL. |
-| No webhooks, no "changed since" filter | A full crawl is the only way to see every change and delete. |
+| No webhooks, no "changed since" filter | Only a full crawl sees every change and delete, so one runs nightly. |
 | The cursor is a plain offset (read in `vendor/server.py`) | Rows shift mid-crawl, so a row can be skipped or repeated. |
 | Accepts any category string, including `""` | We own the category list and validate it ourselves. |
 
@@ -35,21 +35,22 @@ What Ledgerly gives us, and what that forces:
 - *Why:* Ledgerly can't filter or sum, so a proxy would fetch every page on every request, and the app would go down with the vendor.
 - *Cost:* staleness, which we show ("Synced 10:42 AM", stale banner).
 
-**Why crawl every page?** We can't tell which rows changed without looking at them all:
+**Why a full crawl at all?** We can't tell which rows changed without looking at them all:
 - **Any row can change, on any page:** a pending row posts, a category is edited, the bank corrects an old row. Ledgerly has no "changed since" filter.
 - **Any row can be deleted**, and a deletion leaves no trace. We only notice it by seeing what's missing.
-- **New rows can land anywhere.** The list is sorted by `posted_on`, not arrival, and a row arriving today can be dated in the past (a new member's history, a late bank row).
 
-**What is `posted_on`?** The contract only says "the member's local date". It doesn't say whether that's the purchase date or the settlement date, or what it holds while pending. It isn't when Ledgerly received the row, and there's no `created_at`. A question for the vendor.
+**Why only 2 days the rest of the time? An assumption, made on purpose.** I assume a new row's `posted_on` is the day Ledgerly received it, so new rows land at the top of the list. The contract doesn't say this, and the mock accepts any date. If it's wrong, a backdated row (a new member's history, a late bank row) waits for the nightly crawl, or for `just sync --full`.
+
+**What is `posted_on`?** The contract only says "the member's local date". It doesn't say whether that's the purchase date or the settlement date, or what it holds while pending. It doesn't say it's when Ledgerly received the row either. That's the assumption above, and there's no `created_at` to check it against. A question for the vendor.
 
 How one sync works:
-1. Crawl every page over one connection. Retry a failed page up to 3 times. If it still fails, change nothing.
+1. Crawl from the top over one connection: back to 2 days ago, or every page for the nightly crawl. Retry a failed page up to 3 times. If it still fails, change nothing.
 2. Dedupe by `id`, since the offset cursor can repeat rows. Skip malformed rows.
-3. **Confirm each missing row** with `GET /v1/transactions/{id}`: 404 deletes, 200 keeps, any error keeps.
+3. **Confirm each missing row** in the dates crawled with `GET /v1/transactions/{id}`: 404 deletes, 200 keeps, any error keeps.
 4. Write only rows that changed, compared field by field.
 5. Skip rows the member changed while the crawl ran.
 
-When it runs: on startup, on Refresh, and when a read finds the copy over 60s old. **A page load never waits for it:** it adds a job to a Postgres table, and a worker picks it up.
+When it runs: on startup, on Refresh, when a read finds the copy over 60s old, and a full crawl nightly. **A page load never waits for it:** it adds a job to a Postgres table, and a worker picks it up.
 
 ---
 
@@ -60,6 +61,7 @@ When it runs: on startup, on Refresh, and when a read finds the copy over 60s ol
 | **A clean crawl is not proof a row was deleted** | The offset cursor can skip a row that still exists. Deleting on absence would remove a real transaction. One `GET` per missing row fixes it, and normally nothing is missing. |
 | **Sync can't undo a recategorize** | A crawl takes a snapshot, then writes. A category saved in between would be overwritten. We skip rows written after the crawl started, by Postgres's clock, because the worker and web server have their own. A test with the web server's clock 5 minutes off lost the category before this fix. |
 | **We compare content, not `updated_at`** | "Newer wins" never heals if the vendor's clock goes backwards. A real bug we hit. |
+| **A sync reads 2 pages, not 31** | Measured with 3,055 transactions. The nightly crawl, a missed night and a failed full crawl all fall back to a full one. |
 | **Page loads don't wait for Ledgerly** | With 10,000 transactions and an old copy: 401 ms before, 13 ms with the worker. |
 | **Two unique indexes run the queue** | At most one job waiting and one running. 100 page loads add one job, and two workers can't crawl at once. |
 | **A dead or stalled worker is safe** | Its lease expires and another worker retries. If the first one wakes up, it can't save: the rows and "job succeeded" commit together or not at all. Killed one mid-crawl: the retry succeeded, nothing lost. |
@@ -67,7 +69,7 @@ When it runs: on startup, on Refresh, and when a read finds the copy over 60s ol
 | **One bad row doesn't stop the sync** | It's skipped, the member is told, and our last good copy stays. It must never look "missing", or we'd delete it. Tried with a row dated `2026-13-45`. |
 | **Vendor down: data stays, clearly marked** | Reads serve the copy with a stale banner. Never synced: "Couldn't load", not "No transactions". |
 
-**The honest limit:** every sync still costs about N/100 vendor requests. The worker makes pages fast, not the crawl cheap. That doesn't scale to millions of members. The real fix is a change feed or webhooks from the vendor.
+**The honest limit:** the recent crawl rests on an assumption about `posted_on`, and every member still needs a full crawl each night. The real fix is a change feed, webhooks, or at least a `created_at` from the vendor.
 
 ---
 
@@ -171,7 +173,7 @@ AI wrote most of the first plans and code quickly. The interesting part is where
 | 2 | Deleted any row a clean crawl didn't return | Pushed for confirming each one with a `GET` |
 | 4 | Mocked tests hid whether a real 404 means "not found" | Added tests against real HTTP |
 | 6 | Sync could undo a recategorize, and its first fix ("newer wins") never healed | Targeted the race exactly |
-| 7 | Hybrid crawl assumed new rows land in recent pages | Onboarding brings old-dated rows. Hybrid is now a cost trade-off, not a fix. |
+| 7 | Hybrid crawl assumed new rows land in recent pages | Onboarding brings old-dated rows. I later made the assumption on purpose, written down, with a nightly full crawl behind it. |
 | 8 | Moving sync to a worker added a second clock, and the AI filed it as a "known limit" | Asked if a category saved mid-sync was still safe. Now one clock (Postgres), with a test. |
 | 10 | Proposed an index for the category filter, including Uncategorized | Measured: 100× faster for `travel`, no change for Uncategorized |
 | 11 | Background sync passed its own tests | A second AI review found the banner missing during an outage. Fixed with tests. |
@@ -183,10 +185,10 @@ Full detail in `NOTES.md`.
 ## What I'd do with another day
 
 1. **Multiple members and auth.** Per-member credentials and strict data isolation. The biggest gap for a real product. The job queue would get one queue per member.
-2. **Cut the crawling.** Per-member scheduling and a shared rate limit. Full crawls for new accounts, recent pages plus a nightly full crawl for established ones. Push the vendor for a change feed.
+2. **Cut the nightly crawl.** Spread it over the night, add per-member scheduling and a shared rate limit. Ask the vendor for a change feed, or a `created_at` to replace the assumption.
 3. **Keep the member's category when a row posts.**
 4. **Store suggestions** when a row arrives, not while the page loads. Measure them per tier. Add bulk accept and undo.
-5. **UI tests.** The backend has 135; the frontend has none.
+5. **UI tests.** The backend has 151; the frontend has none.
 6. **Build on clean categories:** business vs. personal, a quarterly tax set-aside, CSV export for an accountant.
 
 ---
@@ -207,4 +209,5 @@ Before starting: `just reset && just up` for a clean stack with the 5 seed rows.
 7. **Optional, for paging:** `just seed 120`, then `just pages`. The October totals change after seeding, so show step 2 first.
 8. **Optional, the worker:** `docker compose logs -f worker` in a second terminal, then click Refresh and watch the job run.
    - A malformed row: `curl -X POST localhost:8080/v1/transactions -d '{"account_id":"a","posted_on":"2026-13-45","amount_cents":1200,"direction":"debit","merchant":"Uber"}'`, then Refresh. The sync succeeds and the banner says 1 transaction couldn't be read. Delete it with `curl -X DELETE localhost:8080/v1/transactions/<id>` and Refresh again.
-   - A crash: `docker compose kill worker` while a sync runs, then `docker compose start worker`. The job fails within 60 s and a retry succeeds.
+   - No worker: `docker compose stop worker`, then Refresh. Pages still load instantly, and the banner appears after 60s. `docker compose start worker` clears it.
+9. **Optional, recent vs. full:** `curl -X DELETE localhost:8080/v1/transactions/txn_000005` (dated Oct 14), then Refresh: the row stays, because it's older than 2 days. `just sync --full` removes it. The worker log shows each job's mode and pages.

@@ -59,7 +59,8 @@ class SyncJob(models.Model):
     """One sync. A job runs once: a retry is a new job, so the table is also the history. See jobs.py."""
 
     state = models.CharField(max_length=9, default="queued")  # queued | running | succeeded | failed
-    reason = models.CharField(max_length=8)  # startup | read | refresh | retry
+    reason = models.CharField(max_length=8)  # startup | read | refresh | retry | nightly
+    mode = models.CharField(max_length=6, default="recent")  # recent: the last 2 days only | full: everything
     run_at = models.DateTimeField()  # don't start before this
     lease_expires_at = models.DateTimeField(null=True)  # a running job is presumed dead after this
     created_at = models.DateTimeField(auto_now_add=True)

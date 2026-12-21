@@ -9,6 +9,8 @@ ALLOWED_HOSTS = ["*"]
 
 VENDOR_URL = os.environ.get("VENDOR_URL", "http://vendor:8080")
 # Tier 3 of the category suggester (plan 4). Off by default: it costs money and sends merchant data out.
+# Hour (UTC) of the nightly full crawl. 8 is midnight Pacific, 3am Eastern.
+NIGHTLY_SYNC_HOUR_UTC = int(os.environ.get("NIGHTLY_SYNC_HOUR_UTC", "8"))
 SUGGEST_LLM_ENABLED = os.environ.get("SUGGEST_LLM_ENABLED", "false").lower() == "true"
 
 INSTALLED_APPS = [

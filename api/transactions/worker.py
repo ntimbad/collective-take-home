@@ -26,6 +26,6 @@ def run_once() -> SyncJob | None:
     except jobs.LeaseLost:
         log.warning("sync job %s lost its lease, nothing saved", job.id)
     job.refresh_from_db()
-    log.info("sync job %s %s: pages=%s seen=%s upserted=%s deleted=%s skipped=%s %s",
-             job.id, job.state, job.pages, job.seen, job.upserted, job.deleted, job.skipped, job.error)
+    log.info("sync job %s %s %s: pages=%s seen=%s upserted=%s deleted=%s skipped=%s %s",
+             job.id, job.mode, job.state, job.pages, job.seen, job.upserted, job.deleted, job.skipped, job.error)
     return job

@@ -5,7 +5,7 @@ from threading import Event
 from django.core.management.base import BaseCommand
 from django.db import InterfaceError, OperationalError, connection
 
-from transactions import worker
+from transactions import jobs, worker
 
 POLL_SECONDS = 1
 
@@ -22,6 +22,7 @@ class Command(BaseCommand):
         logging.info("waiting for jobs")
         while not stop.is_set():
             try:
+                jobs.enqueue_nightly_if_due()
                 ran = worker.run_once()
             except (OperationalError, InterfaceError) as e:
                 logging.warning("database unavailable, trying again: %s", e)

@@ -102,7 +102,7 @@ def main() -> int:
 
     if args.api:
         try:
-            print(f"Synced: {sync_now(args.api)}")
+            print(f"Synced: {sync_now(args.api, full=True)}")  # the rows are backdated, so a recent crawl would miss them
         except (urllib.error.URLError, OSError) as e:
             print(f"Sync call failed ({e}). The next page load asks for a sync.", file=sys.stderr)
     return 0

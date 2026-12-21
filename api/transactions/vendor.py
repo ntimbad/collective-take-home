@@ -4,6 +4,7 @@ import http.client
 import json
 import random
 from collections.abc import Callable
+from datetime import date
 from time import sleep
 from urllib.parse import quote, urlsplit
 
@@ -74,9 +75,10 @@ def _get_page(path: str, conn: http.client.HTTPConnection) -> dict:
             sleep(random.uniform(0, 0.5 * 2**attempt))
 
 
-def list_all(on_page: Callable[[int], None] | None = None) -> list[dict]:
+def list_all(on_page: Callable[[int], None] | None = None, stop_before: date | None = None) -> list[dict]:
     """Crawl every page over one connection. Raises VendorError if any page fails (never returns a partial list).
-    Calls `on_page` with the number of pages fetched so far."""
+    Calls `on_page` with the number of pages fetched so far. With `stop_before`, stop after the page that reaches
+    rows posted before that date: the list is newest first, so everything after it is older."""
     rows, cursor, pages = [], None, 0
     conn = _connect()
     try:
@@ -90,10 +92,18 @@ def list_all(on_page: Callable[[int], None] | None = None) -> list[dict]:
             if on_page:
                 on_page(pages)
             cursor = page.get("next_cursor")
-            if not cursor:
+            if not cursor or (stop_before and _reaches(page["data"], stop_before)):
                 return rows
     finally:
         conn.close()
+
+
+def _reaches(page: list, stop_before: date) -> bool:
+    """Whether the page's last row is older than `stop_before`. A row we can't read says nothing, so keep going."""
+    try:
+        return date.fromisoformat(page[-1]["posted_on"]) < stop_before
+    except (IndexError, KeyError, TypeError, ValueError):
+        return False
 
 
 def health() -> str:

@@ -48,7 +48,7 @@ class SyncTests(TestCase):
         with patch_list([row(1)]):
             sync.sync_transactions()
 
-        def crawl_then_member_recategorizes(on_page=None):
+        def crawl_then_member_recategorizes(**crawl_options):
             snapshot = [row(1, category=None)]  # crawled before the change
             sync.to_model(row(1, category="travel", updated_at="2026-12-17T10:00:00Z")).save()  # recategorize
             return snapshot
@@ -66,7 +66,7 @@ class SyncTests(TestCase):
             with patch_list([row(1)]):
                 sync.sync_transactions()
 
-            def crawl_then_member_recategorizes(on_page=None):
+            def crawl_then_member_recategorizes(**crawl_options):
                 skewed = mock.patch.object(timezone, "now", lambda: real_now() + timedelta(minutes=minutes))
                 with skewed:
                     sync.to_model(row(1, category="travel")).save()

@@ -11,7 +11,7 @@ def error_response(status: int, code: str, message: str) -> Response:
 
 
 JOB_FIELDS = [
-    "id", "state", "reason", "error", "pages", "seen", "upserted", "deleted", "skipped", "created_at", "started_at", "finished_at",
+    "id", "state", "reason", "mode", "error", "pages", "seen", "upserted", "deleted", "skipped", "created_at", "started_at", "finished_at",
 ]
 
 
@@ -21,8 +21,12 @@ def job_response(job: SyncJob, status: int = 200) -> Response:
 
 @api_view(["POST"])
 def sync_view(request):
-    """Ask for a sync. The worker runs it: poll the job to see how it went."""
-    return job_response(jobs.enqueue("refresh"), status=202)
+    """Ask for a sync. The worker runs it: poll the job to see how it went. `?mode=full` asks for a full crawl,
+    for backfills of older rows, which a recent crawl doesn't look at."""
+    mode = request.query_params.get("mode", "recent")
+    if mode not in ("recent", "full"):
+        return error_response(400, "bad_request", "mode must be recent or full.")
+    return job_response(jobs.enqueue("refresh", full=mode == "full"), status=202)
 
 
 @api_view(["GET"])

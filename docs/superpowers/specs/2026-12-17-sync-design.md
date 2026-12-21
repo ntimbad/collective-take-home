@@ -6,7 +6,8 @@ Copy Ledgerly's transactions into Postgres, so the app can filter and summarize 
 ## Goals, non-goals, anti-goals
 **Goals**
 - Ledgerly stays the source of truth. Our table is a cache that can be rebuilt at any time.
-- Every edit, pending-to-posted change and deletion at Ledgerly reaches our copy.
+- Every new row, edit, pending-to-posted change and deletion at Ledgerly reaches our copy. Recent ones arrive with the next sync. Older ones arrive by the next morning.
+- A sync costs a page or two of vendor requests, not a crawl of the member's whole history.
 - When Ledgerly is down, the member still sees their data, clearly marked as stale.
 - The member can ask for the latest data at any time (Refresh).
 - A page load never waits for Ledgerly.
@@ -14,7 +15,7 @@ Copy Ledgerly's transactions into Postgres, so the app can filter and summarize 
 
 **Non-goals**
 - Auth and multiple members. The contract has no concept of a member.
-- Incremental sync. The contract offers nothing to sync from (see Constraints).
+- True incremental sync. The contract offers no change feed (see Constraints). The recent crawl is a cost cut that rests on an assumption (see Approaches).
 
 **Anti-goals**
 - Deleting a transaction that still exists at Ledgerly.
@@ -30,7 +31,8 @@ Nothing. Every other spec depends on this one.
 | Constraint | Source | What we do |
 |---|---|---|
 | Ledgerly has no filtering or aggregation, only `limit` (max 100) and `cursor` | contract | Keep a copy and filter and sum in SQL. Crawl with `limit=100`. |
-| No webhooks and no `updated_since` filter. The list is sorted by `posted_on`, not by when a row changed. | contract | A full crawl is the only way to see every change and deletion. |
+| No webhooks and no `updated_since` filter. The list is sorted by `posted_on`, not by when a row changed. | contract | Only a full crawl sees every change and deletion, so one runs every night. |
+| `POST /v1/transactions` stores whatever `posted_on` the client sends, including past dates | vendor code | Nothing in Ledgerly makes new rows land at the top of the list. The recent crawl assumes it instead (see Approaches). |
 | `id` is unique and stable | contract | Primary key. Upsert by `id`. |
 | Money is integer cents, always positive, with `direction` giving the sign | contract | `BigIntegerField`. Never float. |
 | `posted_on` is the member's local date | contract | `DateField`, no timezone conversion. |
@@ -46,6 +48,7 @@ Nothing. Every other spec depends on this one.
 | How do we find deletions? | Delete whatever a complete crawl didn't return, or confirm each missing row with `GET /v1/transactions/{id}` | **Confirm** | The offset cursor can skip a row that still exists, and the crawl still finishes cleanly. A confirmation `GET` costs nothing when nothing is missing, which is normal. |
 | How do we avoid undoing a recategorize saved mid-crawl? | Keep whichever copy has the newer `updated_at`, or skip rows written locally after the crawl started | **Skip** | Comparing timestamps never heals if the vendor's clock goes backwards. Skipping targets exactly the race, and the next sync refreshes the row. |
 | Where does sync run? | Inside the request, in a thread in the web server, in Celery with Redis, or in a worker process with a job table in Postgres | **Worker and Postgres job table** | Inside a request, a page waits for the whole crawl. A thread dies with the web server, and each web process would run its own. Celery adds two dependencies for one kind of job. Postgres is already here, and jobs in it survive restarts. |
+| How much does each sync crawl? | Every page every time; the last 2 days plus a full crawl nightly; or the last 2 days plus everything back to our oldest pending row | **The last 2 days, and a full crawl nightly** | **Assumption, not in the contract:** a new row's `posted_on` is the day Ledgerly received it. Then new rows always land at the top, and a member with 10,000 transactions costs 1–2 pages per sync instead of 101. Two days, not one, because `posted_on` is the member's local date and our cutoff uses the UTC date. Reaching back to pending rows would keep crawling deep for any row slow to post. The cost: older edits, deletions and postings wait for the nightly crawl. |
 | How does a page pick up changes from a sync that finishes later? | Reload the table by itself, or offer a link | **Offer a link** | Reloading would move rows and drop a category the member picked but hasn't saved. |
 
 ## Design
@@ -54,9 +57,9 @@ Nothing. Every other spec depends on this one.
 **Our category list:** `meals, software, travel, office, taxes, other, income`, served by `GET /api/categories`. The contract doesn't define categories. `NULL` means uncategorized, and `other` is a real choice.
 
 **Sync (`sync.py`):**
-1. Crawl every page over one keep-alive connection until `next_cursor` is `null`. A page that times out, can't connect, or returns 429 or 5xx is retried up to 3 times, after a random wait of up to 0.5s, 1s, then 2s. If it still fails, stop and change nothing.
+1. Crawl from the top over one keep-alive connection. A full crawl goes until `next_cursor` is `null`. A recent crawl stops after the first page whose last row is dated before today minus 2 days. If that row's date can't be read, it keeps going. A page that times out, can't connect, or returns 429 or 5xx is retried up to 3 times, after a random wait of up to 0.5s, 1s, then 2s. If it still fails, stop and change nothing.
 2. Dedupe by `id`, and check every row against the contract. Skip malformed ones: a missing or wrong-typed field, an impossible date, a negative amount, an unknown `direction` or `status`, or text Postgres can't store. If over half are malformed, stop and change nothing, because the format has changed.
-3. Confirm each local row the crawl didn't return. A malformed row was returned, so it isn't missing: our last good copy stays.
+3. Confirm each local row the crawl didn't return, within the dates it covered: all of them for a full crawl, only those dated on or after the cutoff for a recent one. A malformed row was returned, so it isn't missing: our last good copy stays.
    Results of the `GET`:
    - `404`: really deleted, so delete it.
    - `200`: the crawl skipped it, so keep it and upsert the returned row.
@@ -71,7 +74,8 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 5 touches only t
 | Column | Meaning |
 |---|---|
 | `state` | `queued`, `running`, `succeeded` or `failed`. A job runs once. A retry is a new job. |
-| `reason` | `startup`, `read`, `refresh` or `retry` |
+| `reason` | `startup`, `read`, `refresh`, `retry` or `nightly` |
+| `mode` | `recent` (the last 2 days) or `full` |
 | `run_at` | Don't start before this time |
 | `lease_expires_at` | A running job is presumed dead after this |
 | `created_at`, `started_at`, `finished_at` | Timing |
@@ -84,10 +88,12 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 5 touches only t
 - **A worker that lost its lease can't write.** Marking the job `succeeded` happens in the same transaction as the rows, and only works if the job is still `running`. Otherwise everything rolls back.
 - **After a failure**, the worker queues a retry. The wait is 30s, doubling with each failure in a row, up to 10 minutes. Failed Refresh clicks don't count, so clicking during an outage doesn't push the retry further away.
 - **History:** finished jobs are kept for 7 days.
+- **Which mode:** a job is `full` if it's the nightly one, if it's a retry of a full one, if `?mode=full` asked for it, or if no full crawl has succeeded in 26 hours (the first sync, or a missed night). Otherwise it's `recent`. Asking for a full crawl turns a queued recent job into a full one, never the other way round.
 
 **What adds a job:**
 - **A read** of transactions, summary or review adds one if the last success is over 60s old and no job is queued or running. It then answers from our copy right away.
 - **Refresh** always wants a crawl that starts after the click. If one is running, it queues the next. If a retry is waiting, it's moved up to now.
+- **Nightly:** the worker queues a full crawl once after 08:00 UTC (`NIGHTLY_SYNC_HOUR_UTC`), unless one was asked for since then. That's midnight Pacific.
 - **Startup** runs one sync before the web server starts, so the first page has data. If Ledgerly is down, the server starts anyway.
 
 **The worker** (`manage.py sync_worker`, the `worker` service) looks for a due job every second. It waits for migrations before starting, and Docker restarts it if it dies.
@@ -96,7 +102,7 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 5 touches only t
 
 | Endpoint | Returns |
 |---|---|
-| `POST /api/sync` | `202` with the job: `{id, state, error, ...}` |
+| `POST /api/sync` | `202` with the job: `{id, state, reason, mode, error, ...}`. `?mode=full` asks for a full crawl. Any other `mode` returns `400`. |
 | `GET /api/sync/jobs/{id}` | The job, or `404` |
 | `GET /api/sync/status` | `{last_synced_at, stale, syncing, data_version, skipped}`. The three reads include these fields too. |
 
@@ -129,11 +135,20 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 5 touches only t
 | Ledgerly sends a malformed row | It's skipped, counted and shown in the banner. If we have an older good copy, it stays. The row syncs normally once it's fixed. |
 | A category save gets a malformed reply | `502`, and our row doesn't change. The next sync picks up what Ledgerly saved. |
 | A crawl hits an unexpected error, such as a page with no `data` | The job fails with the error recorded. Pages still load, marked stale. |
+| A row older than 2 days is edited or deleted at Ledgerly | A recent crawl doesn't reach it, so it isn't treated as missing. The nightly crawl picks it up. |
+| A new row arrives with an old date, such as a new member's history | It breaks the assumption. It appears after the nightly crawl, or right away with `?mode=full`. The seed script asks for a full crawl. |
+| The last row on a page is malformed | Its date can't be read, so a recent crawl keeps going instead of stopping early. |
+| The nightly crawl fails | Its retry is a full crawl too. |
+| The worker is down at the nightly hour | The first sync after 26 hours without a full crawl is a full one. |
 | Ledgerly sends `""` for a category we store as `NULL` | Normalized before comparing, so it isn't counted as a change. |
 | The member recategorizes during a crawl | The row was written after the crawl started, so sync skips it this time. The next sync refreshes it. |
 
 ## Known limits
-- **Vendor load:** every sync still costs about N/100 requests, even when nothing changed. The worker makes pages fast and syncs reliable, but only webhooks or a change feed from the vendor cuts the crawling. See `NOTES.md` trade-off #1.
+- **Vendor load:** a sync costs 1–2 requests for a typical member, plus about N/100 once a night. Only webhooks or a change feed from the vendor removes the nightly crawl. See `NOTES.md` trade-off #1.
+- **The recent crawl rests on an assumption.** If Ledgerly ever backdates new rows, they appear only after the nightly crawl. A pending row older than 2 days that posts, and an edit or deletion of an older row, also wait up to a day, unless someone asks for a full crawl.
+- **One field, two meanings.** The monthly summary uses `posted_on` as the day the money moved, and the recent crawl uses it as the day Ledgerly received the row. They only agree if banks send rows the day they happen. A separate `created_at` from Ledgerly would remove the assumption.
+- **One nightly hour for everyone.** With many members, the nightly crawls would be spread out over the night.
+- **A wasted crawl on startup.** If a full crawl is due, page loads during the startup crawl queue a second full one.
 - **The first load after a quiet spell shows older data** until the sync finishes and the link appears.
 - **Clocks:** job times (`run_at`, leases) use each machine's own clock. A difference of a few seconds only shifts when a job starts or expires. If workers' clocks were more than a minute apart, they could take over each other's live jobs. No old data would be saved, but syncs could keep failing.
 - **One queue for everyone.** With several members, both unique indexes would include `member_id`.
@@ -143,11 +158,12 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 5 touches only t
 - `docker compose up --build` on a clean volume gives 5 rows with no manual step.
 - Syncing twice still gives 5 rows. The second sync returns `upserted == 0` and `deleted == 0`.
 - After `curl -X POST localhost:8080/v1/transactions` with `posted_on: "2026-13-45"`, a sync has `state: succeeded` and `skipped: 1`, and the page shows the banner.
-- `curl -X DELETE localhost:8080/v1/transactions/txn_000005`, then `POST /api/sync`, returns `202` and removes the row locally once the job has `state: succeeded` and `deleted: 1`.
+- After `curl -X DELETE localhost:8080/v1/transactions/txn_000005` (dated Oct 14), `POST /api/sync` gives `mode: recent` and `deleted: 0`, and the row stays. `POST /api/sync?mode=full` returns `202` and removes it once the job has `state: succeeded` and `deleted: 1`.
+- After `python3 scripts/generate_transactions.py --count 3000 --api ''` on the seed data (3,005 rows over 90 days), `just sync` gives `mode: recent` and `pages: 2`, and `just sync --full` gives `mode: full` and `pages: 31`.
 - With the vendor stopped, reads return cached rows with `stale: true`. With no cache, they return `503`.
 - With the worker stopped and the copy over 60s old, `GET /api/transactions` still answers right away, and says `stale: true` 60s later. Starting the worker clears it.
 - With 10,000 transactions, `GET /api/transactions` during a crawl takes under 200 ms.
-- In the UI, after deleting a row at Ledgerly, clicking Refresh removes it without a page reload, and the "Synced" time updates. With the vendor stopped, Refresh shows "Couldn't get the latest from Ledgerly" and the rows stay.
+- In the UI, after adding a row at Ledgerly dated today, clicking Refresh shows it without a page reload, and the "Synced" time updates. With the vendor stopped, Refresh shows "Couldn't get the latest from Ledgerly" and the rows stay.
 - These tests pass:
   - idempotent upsert, field update, normalization, dedupe
   - confirmed delete (404), skipped row kept (200), unsure row kept (error), no confirmation calls when nothing is missing
@@ -159,5 +175,7 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 5 touches only t
   - a page is retried on a timeout, 429 or 5xx but not on other 4xx, and the wait after failed jobs doubles up to 10 minutes
   - an old copy alone isn't stale, but an unclaimed due job is
   - a crawl of 3 pages uses 1 TCP connection (against a local HTTP/1.1 server)
+  - a recent crawl stops at the cutoff, leaves older rows alone and still deletes a recent one, and a full crawl finds old deletions
+  - the first sync is full, later ones are recent, an overdue full crawl runs at the next sync, the nightly one is queued once after the hour, and a failed full crawl retries as full
 
 Run: `docker compose exec api python manage.py test transactions`
