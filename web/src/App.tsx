@@ -16,7 +16,7 @@ const ROUTES = [
 export function App() {
   const [href, setHref] = useState(window.location.href);
   const [todoCount, setTodoCount] = useState<number | null>(null);
-  // Bumped after a successful Refresh, so the page refetches and the badge recounts.
+  // Bumped after a successful "Sync last 2 days", so the page refetches and the badge recounts.
   const [syncCount, setSyncCount] = useState(0);
 
   useEffect(() => {
@@ -25,7 +25,7 @@ export function App() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
-  // The badge refreshes on every navigation, after any category change, and after a Refresh.
+  // The badge refreshes on every navigation, after any category change, and after a sync from the button.
   useEffect(() => {
     const refresh = () => getReviewCount().then((r) => setTodoCount(r.count), () => setTodoCount(null));
     refresh();
@@ -35,7 +35,7 @@ export function App() {
 
   const route = ROUTES.find((r) => r.path === new URL(href).pathname) ?? ROUTES[0];
   const Page = route.page;
-  // Remount on every navigation (to re-read URL params) and after a Refresh (to refetch).
+  // Remount on every navigation (to re-read URL params) and after a sync from the button (to refetch).
   const pageKey = `${href}#${syncCount}`;
   const reload = () => setSyncCount((n) => n + 1);
 

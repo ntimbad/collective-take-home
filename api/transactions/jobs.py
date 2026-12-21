@@ -140,6 +140,7 @@ def status() -> dict:
         stuck = False
     return {
         "last_synced_at": state.last_synced_at,
+        "last_full_synced_at": state.last_full_synced_at,
         "stale": state.last_synced_at is None or not state.last_attempt_ok or stuck,
         "syncing": running is not None or (queued is not None and queued.run_at <= now),
         "data_version": state.data_version,

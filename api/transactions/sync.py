@@ -187,8 +187,10 @@ def sync_transactions(job: SyncJob | None = None, mode: str = "full") -> dict:
         if job:  # before SyncState, the same lock order as jobs.fail, so the two can't deadlock
             jobs.succeed(job, {**result, "error": describe(skipped)})
         SyncState.objects.get_or_create(id=1)
+        now = timezone.now()
         SyncState.objects.filter(id=1).update(
-            last_synced_at=timezone.now(),
+            last_synced_at=now,
+            **({"last_full_synced_at": now} if cutoff is None else {}),
             last_attempt_ok=True,
             skipped=len(skipped),
             data_version=F("data_version") + (1 if models or deleted else 0),

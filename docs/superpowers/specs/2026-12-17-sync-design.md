@@ -9,7 +9,7 @@ Copy Ledgerly's transactions into Postgres, so the app can filter and summarize 
 - Every new row, edit, pending-to-posted change and deletion at Ledgerly reaches our copy. Recent ones arrive with the next sync. Older ones arrive by the next morning.
 - A sync costs a page or two of vendor requests, not a crawl of the member's whole history.
 - When Ledgerly is down, the member still sees their data, clearly marked as stale.
-- The member can ask for the latest data at any time (Refresh).
+- The member can ask for the last 2 days at any time (the "Sync last 2 days" button).
 - A page load never waits for Ledgerly.
 - One failed request to Ledgerly doesn't waste a whole crawl.
 
@@ -52,7 +52,7 @@ Nothing. Every other spec depends on this one.
 | How does a page pick up changes from a sync that finishes later? | Reload the table by itself, or offer a link | **Offer a link** | Reloading would move rows and drop a category the member picked but hasn't saved. |
 
 ## Design
-**Data model:** `Transaction` holds the contract's fields plus `synced_at` (set by Postgres on every local write). Indexes on `(posted_on, id)` and `(category, posted_on, id)`, which also cover lookups by `posted_on` or `category` alone. `SyncState` is a single row with `last_synced_at`, `last_attempt_ok`, `skipped` (malformed rows in the last good sync) and `data_version`, a counter that goes up when a sync changes any row. `SyncJob` has one row per sync, described below.
+**Data model:** `Transaction` holds the contract's fields plus `synced_at` (set by Postgres on every local write). Indexes on `(posted_on, id)` and `(category, posted_on, id)`, which also cover lookups by `posted_on` or `category` alone. `SyncState` is a single row with `last_synced_at` (any good sync), `last_full_synced_at` (the last good full crawl), `last_attempt_ok`, `skipped` (malformed rows in the last good sync) and `data_version`, a counter that goes up when a sync changes any row. `SyncJob` has one row per sync, described below.
 
 **Our category list:** `meals, software, travel, office, taxes, other, income`, served by `GET /api/categories`. The contract doesn't define categories. `NULL` means uncategorized, and `other` is a real choice.
 
@@ -86,13 +86,13 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 5 touches only t
 - **Claiming:** the worker takes the queued job that is due with `SELECT ... FOR UPDATE SKIP LOCKED`, so several workers are safe.
 - **Lease:** 60s, renewed after every page and every confirmation. If it expires, any worker marks the job `failed` and queues a retry that is due now.
 - **A worker that lost its lease can't write.** Marking the job `succeeded` happens in the same transaction as the rows, and only works if the job is still `running`. Otherwise everything rolls back.
-- **After a failure**, the worker queues a retry. The wait is 30s, doubling with each failure in a row, up to 10 minutes. Failed Refresh clicks don't count, so clicking during an outage doesn't push the retry further away.
+- **After a failure**, the worker queues a retry. The wait is 30s, doubling with each failure in a row, up to 10 minutes. Failed button clicks don't count, so clicking during an outage doesn't push the retry further away.
 - **History:** finished jobs are kept for 7 days.
 - **Which mode:** a job is `full` if it's the nightly one, if it's a retry of a full one, if `?mode=full` asked for it, or if no full crawl has succeeded in 26 hours (the first sync, or a missed night). Otherwise it's `recent`. Asking for a full crawl turns a queued recent job into a full one, never the other way round.
 
 **What adds a job:**
 - **A read** of transactions, summary or review adds one if the last success is over 60s old and no job is queued or running. It then answers from our copy right away.
-- **Refresh** always wants a crawl that starts after the click. If one is running, it queues the next. If a retry is waiting, it's moved up to now.
+- **The "Sync last 2 days" button** (`reason: refresh`) always wants a crawl that starts after the click. If one is running, it queues the next. If a retry is waiting, it's moved up to now.
 - **Nightly:** the worker queues a full crawl once after 08:00 UTC (`NIGHTLY_SYNC_HOUR_UTC`), unless one was asked for since then. That's midnight Pacific.
 - **Startup** runs one sync before the web server starts, so the first page has data. If Ledgerly is down, the server starts anyway.
 
@@ -104,15 +104,15 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 5 touches only t
 |---|---|
 | `POST /api/sync` | `202` with the job: `{id, state, reason, mode, error, ...}`. `?mode=full` asks for a full crawl. Any other `mode` returns `400`. |
 | `GET /api/sync/jobs/{id}` | The job, or `404` |
-| `GET /api/sync/status` | `{last_synced_at, stale, syncing, data_version, skipped}`. The three reads include these fields too. |
+| `GET /api/sync/status` | `{last_synced_at, last_full_synced_at, stale, syncing, data_version, skipped}`. The three reads include these fields too. |
 
 **`stale`** is true if the last attempt failed, or if a job has been due for over 60s and no live worker is running it. A job that waited behind a long run counts from when that run ended. The age of the copy alone doesn't make it stale: after a quiet night the copy is old, but nothing is wrong. **`syncing`** is true while a job is running or due.
 
-**Refresh button** (`web/src/refresh.tsx`, in the top bar on every page):
-- It shows "Synced 10:42 AM", from the latest API response with `last_synced_at`.
-- Clicking it disables it, shows "Refreshing…" and checks the job every second. On success, the current page refetches and the "To categorize" badge recounts.
+**"Sync last 2 days" button** (`web/src/refresh.tsx`, in the top bar on every page). It was called "Refresh" until syncs stopped crawling everything: a member would expect Refresh to pick up any change, and an edit to an older row waits for the nightly crawl. Hovering it says so: "Older changes sync overnight."
+- Beside it, two lines from the latest API response: "Last 2 days synced 1:31 PM" (`last_synced_at`) and "Full sync 1:30 PM" (`last_full_synced_at`, or "not yet"). Showing both makes it plain that an edit to an older row waits for the full sync. A full sync also counts as a 2-day one, so the first time is never older than the second.
+- Clicking it disables it, shows "Syncing…" and checks the job every second. On success, the current page refetches and the "To categorize" badge recounts.
 - If the job fails, it says "Couldn't get the latest from Ledgerly. Showing saved data." and leaves the page as it is. After 60s without a result, it says "This is taking longer than usual. Showing saved data."
-- The refetch remounts the page, so a category picked but not yet saved with Update is dropped. The member pressed Refresh, so we show Ledgerly's latest.
+- The refetch remounts the page, so a category picked but not yet saved with Update is dropped. The member asked for a sync, so we show Ledgerly's latest.
 
 **New data link:** if a page loads while `syncing` or `stale` is true, the app keeps checking the status until neither is: every 2s during a sync, every 15s between retries. If `data_version` went up, it shows "New data available. Show". Clicking it refetches the page. The rows never change without a click.
 
@@ -130,7 +130,7 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 5 touches only t
 | Many requests find the copy old at once | The unique index lets one add a job. The rest carry on. |
 | The worker is killed mid-crawl | Nothing was written. The lease expires within 60s, and the next worker retries. |
 | A worker stalls past its lease, then wakes up | Its job is no longer `running`, so its write rolls back. |
-| Refresh is clicked during a crawl | A second job runs after it, because the crawl may already have passed the row that changed. |
+| The button is clicked during a crawl | A second job runs after it, because the crawl may already have passed the row that changed. |
 | No worker is running | Pages still load. After 60s they are marked stale. |
 | Ledgerly sends a malformed row | It's skipped, counted and shown in the banner. If we have an older good copy, it stays. The row syncs normally once it's fixed. |
 | A category save gets a malformed reply | `502`, and our row doesn't change. The next sync picks up what Ledgerly saved. |
@@ -163,7 +163,7 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 5 touches only t
 - With the vendor stopped, reads return cached rows with `stale: true`. With no cache, they return `503`.
 - With the worker stopped and the copy over 60s old, `GET /api/transactions` still answers right away, and says `stale: true` 60s later. Starting the worker clears it.
 - With 10,000 transactions, `GET /api/transactions` during a crawl takes under 200 ms.
-- In the UI, after adding a row at Ledgerly dated today, clicking Refresh shows it without a page reload, and the "Synced" time updates. With the vendor stopped, Refresh shows "Couldn't get the latest from Ledgerly" and the rows stay.
+- In the UI, after adding a row at Ledgerly dated today, clicking "Sync last 2 days" shows it without a page reload, and the "Last 2 days synced" time updates while "Full sync" stays the same. With the vendor stopped, the button shows "Couldn't get the latest from Ledgerly" and the rows stay.
 - These tests pass:
   - idempotent upsert, field update, normalization, dedupe
   - confirmed delete (404), skipped row kept (200), unsure row kept (error), no confirmation calls when nothing is missing
@@ -176,6 +176,7 @@ Steps 1 to 3 call the vendor before the transaction opens. Step 5 touches only t
   - an old copy alone isn't stale, but an unclaimed due job is
   - a crawl of 3 pages uses 1 TCP connection (against a local HTTP/1.1 server)
   - a recent crawl stops at the cutoff, leaves older rows alone and still deletes a recent one, and a full crawl finds old deletions
+  - status reports when each kind of sync last finished, and a recent sync doesn't move the full one
   - the first sync is full, later ones are recent, an overdue full crawl runs at the next sync, the nightly one is queued once after the hour, and a failed full crawl retries as full
 
 Run: `docker compose exec api python manage.py test transactions`

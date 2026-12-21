@@ -15,7 +15,8 @@ export type Transaction = {
 
 /** Comes with every read. `syncing`: a sync is running or about to. `data_version`: goes up when a sync changes rows. */
 export type SyncStatus = {
-  last_synced_at: string | null;
+  last_synced_at: string | null; // any good sync, the last 2 days or full
+  last_full_synced_at: string | null; // the last good full sync, which checks every transaction
   stale: boolean;
   syncing: boolean;
   data_version: number;

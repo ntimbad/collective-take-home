@@ -107,9 +107,10 @@ export function NewDataLink({ onShow }: { onShow: () => void }) {
   );
 }
 
-/** Pulls the latest from Ledgerly now, instead of waiting for the next page load to ask. */
+/** Syncs the last 2 days from Ledgerly now, instead of waiting for the next page load to ask. Older changes arrive
+ * with the nightly full crawl, so the label says "last 2 days" rather than promising everything. */
 export function RefreshButton({ onSynced }: { onSynced: () => void }) {
-  const lastSyncedAt = useSyncStatus()?.last_synced_at;
+  const status = useSyncStatus();
   const [state, setState] = useState<State>({ kind: "idle" });
 
   async function refresh() {
@@ -129,7 +130,7 @@ export function RefreshButton({ onSynced }: { onSynced: () => void }) {
         });
       }
     } catch {
-      setState({ kind: "failed", message: "Refresh failed. Try again." });
+      setState({ kind: "failed", message: "Sync failed. Try again." });
     }
   }
 
@@ -138,13 +139,27 @@ export function RefreshButton({ onSynced }: { onSynced: () => void }) {
     <>
       <span className={state.kind === "failed" ? "refresh-status failed" : "refresh-status"} role="status">
         {syncing
-          ? "Getting the latest from Ledgerly…"
+          ? "Syncing the last 2 days from Ledgerly…"
           : state.kind === "failed"
             ? state.message
-            : lastSyncedAt && `Synced ${formatSynced(lastSyncedAt)}`}
+            : status?.last_synced_at && (
+                <>
+                  <span title="New and changed transactions from the last 2 days">
+                    Last 2 days synced {formatSynced(status.last_synced_at)}
+                  </span>
+                  <span title="Every transaction, including edits and deletions of older ones. Runs nightly.">
+                    Full sync {status.last_full_synced_at ? formatSynced(status.last_full_synced_at) : "not yet"}
+                  </span>
+                </>
+              )}
       </span>
-      <button type="button" onClick={refresh} disabled={syncing}>
-        {syncing ? "Refreshing…" : "Refresh"}
+      <button
+        type="button"
+        onClick={refresh}
+        disabled={syncing}
+        title="Gets new and changed transactions from the last 2 days. Older changes sync overnight."
+      >
+        {syncing ? "Syncing…" : "Sync last 2 days"}
       </button>
     </>
   );

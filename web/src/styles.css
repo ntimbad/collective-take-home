@@ -51,7 +51,7 @@ nav a {
 nav a:hover { color: var(--fg); }
 nav a[aria-current="page"] { color: var(--fg); border-bottom-color: var(--accent); }
 .refresh { margin-left: auto; display: flex; align-items: center; gap: 10px; white-space: nowrap; }
-.refresh-status { font-size: 0.8rem; color: var(--muted); }
+.refresh-status { font-size: 0.8rem; color: var(--muted); display: inline-flex; flex-direction: column; align-items: flex-end; line-height: 1.3; }
 .refresh-status.failed { color: var(--warn-fg); }
 .new-data { font-size: 0.85rem; font-weight: 500; }
 .new-data button { padding: 3px 10px; margin-left: 4px; font-size: 0.85rem; }

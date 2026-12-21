@@ -6,7 +6,7 @@ A Django and Postgres API with a React app, all started by `docker compose up --
 
 | # | Feature | What the member gets |
 |---|---|---|
-| 0 | **Sync** | A copy of Ledgerly's data in Postgres, so filters and totals are fast and the app still works when Ledgerly is down (stale banner, "last synced"). A background worker keeps it up to date, so pages never wait for Ledgerly. |
+| 0 | **Sync** | A copy of Ledgerly's data in Postgres, so filters and totals are fast and the app still works when Ledgerly is down (stale banner, and when the last 2-day and full syncs ran). A background worker keeps it up to date, so pages never wait for Ledgerly. |
 | 1 | **Transactions** | Filter by category (including Uncategorized), date range and status. Filters live in the URL. Paging uses a stable keyset cursor. |
 | 2 | **Monthly summary** | Spend, income, net and spend by category. Each bar links to the matching transactions. It opens on the latest month with data. |
 | 3 | **Recategorize** | An inline dropdown with explicit Update and Cancel. Saved to Ledgerly first, then the local row is updated from Ledgerly's reply. |
@@ -151,7 +151,7 @@ In priority order:
 
 ### 1. Sync does not scale (the big one)
 
-**What I built:** Postgres holds a copy of Ledgerly's data. A sync crawls from the newest row back to 2 days ago and upserts by `id`. Once a night, a full crawl fetches every page and also catches edits and deletions of older rows. A worker process runs the syncs: on startup, when the member clicks Refresh, when a read finds the copy older than 60s, and nightly. The read doesn't wait.
+**What I built:** Postgres holds a copy of Ledgerly's data. A sync crawls from the newest row back to 2 days ago and upserts by `id`. Once a night, a full crawl fetches every page and also catches edits and deletions of older rows. A worker process runs the syncs: on startup, when the member clicks "Sync last 2 days", when a read finds the copy older than 60s, and nightly. The read doesn't wait.
 
 **Why it fits this exercise:** there are 5 rows and one member. The contract has no webhooks and no `updated_since` filter, and it sorts by `posted_on`, not `updated_at`. That means only a full crawl catches every edit and deletion, so one still runs every night.
 

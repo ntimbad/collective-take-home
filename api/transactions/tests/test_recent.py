@@ -80,6 +80,19 @@ class RecentSyncTests(TestCase):
         get.assert_called_once_with("txn_000002")
         self.assertEqual(result["deleted"], 1)
 
+    def test_status_shows_when_each_kind_of_sync_last_finished(self):
+        full = jobs.status()["last_full_synced_at"]
+        self.assertIsNotNone(full)
+        with mock.patch.object(timezone, "now", lambda: NOW + timedelta(minutes=5)), patch_list([self.recent]):
+            sync.sync_transactions(mode="recent")
+        status = jobs.status()
+        self.assertEqual(status["last_synced_at"], NOW + timedelta(minutes=5))
+        self.assertEqual(status["last_full_synced_at"], full)  # a recent sync doesn't move it
+
+    def test_reads_carry_the_last_full_sync(self):
+        self.assertIn("last_full_synced_at", self.client.get("/api/sync/status").json())
+        self.assertIn("last_full_synced_at", self.client.get("/api/transactions").json())
+
     def test_full_crawl_still_finds_old_deletions(self):
         with patch_list([self.recent]), patch_get(exc=vendor.VendorError(404, "not_found", "gone")):
             result = sync.sync_transactions(mode="full")

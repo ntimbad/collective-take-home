@@ -33,7 +33,7 @@ What Ledgerly gives us, and what that forces:
 
 **Decision: keep a copy in Postgres instead of proxying every request.**
 - *Why:* Ledgerly can't filter or sum, so a proxy would fetch every page on every request, and the app would go down with the vendor.
-- *Cost:* staleness, which we show ("Synced 10:42 AM", stale banner).
+- *Cost:* staleness, which we show ("Last 2 days synced 1:31 PM", "Full sync 1:30 PM", stale banner).
 
 **Why a full crawl at all?** We can't tell which rows changed without looking at them all:
 - **Any row can change, on any page:** a pending row posts, a category is edited, the bank corrects an old row. Ledgerly has no "changed since" filter.
@@ -50,7 +50,7 @@ How one sync works:
 4. Write only rows that changed, compared field by field.
 5. Skip rows the member changed while the crawl ran.
 
-When it runs: on startup, on Refresh, when a read finds the copy over 60s old, and a full crawl nightly. **A page load never waits for it:** it adds a job to a Postgres table, and a worker picks it up.
+When it runs: on startup, on "Sync last 2 days", when a read finds the copy over 60s old, and a full crawl nightly. **A page load never waits for it:** it adds a job to a Postgres table, and a worker picks it up.
 
 ---
 
@@ -203,11 +203,11 @@ Before starting: `just reset && just up` for a clean stack with the 5 seed rows.
 4. **Back to Summary:** travel is $312.75, uncategorized is gone. The nav badge dropped.
 5. **Recategorize** any row to something else, and show "Updating…" then "Updated".
 6. **Failure states** (do this last, because restarting the vendor resets it to the seed data): `docker compose stop vendor`.
-   - Click Refresh: "Couldn't get the latest from Ledgerly. Showing saved data."
+   - Click "Sync last 2 days": "Couldn't get the latest from Ledgerly. Showing saved data."
    - Try an Update: "Update failed", and the category doesn't change.
    - `docker compose start vendor` afterwards.
 7. **Optional, for paging:** `just seed 120`, then `just pages`. The October totals change after seeding, so show step 2 first.
-8. **Optional, the worker:** `docker compose logs -f worker` in a second terminal, then click Refresh and watch the job run.
-   - A malformed row: `curl -X POST localhost:8080/v1/transactions -d '{"account_id":"a","posted_on":"2026-13-45","amount_cents":1200,"direction":"debit","merchant":"Uber"}'`, then Refresh. The sync succeeds and the banner says 1 transaction couldn't be read. Delete it with `curl -X DELETE localhost:8080/v1/transactions/<id>` and Refresh again.
-   - No worker: `docker compose stop worker`, then Refresh. Pages still load instantly, and the banner appears after 60s. `docker compose start worker` clears it.
-9. **Optional, recent vs. full:** `curl -X DELETE localhost:8080/v1/transactions/txn_000005` (dated Oct 14), then Refresh: the row stays, because it's older than 2 days. `just sync --full` removes it. The worker log shows each job's mode and pages.
+8. **Optional, the worker:** `docker compose logs -f worker` in a second terminal, then click "Sync last 2 days" and watch the job run.
+   - A malformed row: `curl -X POST localhost:8080/v1/transactions -d '{"account_id":"a","posted_on":"2026-13-45","amount_cents":1200,"direction":"debit","merchant":"Uber"}'`, then click "Sync last 2 days". The sync succeeds and the banner says 1 transaction couldn't be read. Delete it with `curl -X DELETE localhost:8080/v1/transactions/<id>` and sync again.
+   - No worker: `docker compose stop worker`, then click "Sync last 2 days". Pages still load instantly, and the banner appears after 60s. `docker compose start worker` clears it.
+9. **Optional, recent vs. full:** `curl -X DELETE localhost:8080/v1/transactions/txn_000005` (dated Oct 14), then click "Sync last 2 days": the row stays, because it's older than 2 days. `just sync --full` removes it. The worker log shows each job's mode and pages.

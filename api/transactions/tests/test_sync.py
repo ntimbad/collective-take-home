@@ -263,7 +263,7 @@ class EndpointTests(TestCase):
     def test_status_endpoint(self):
         self.make_copy_old()
         r = self.client.get("/api/sync/status")
-        self.assertEqual(set(r.json()), {"last_synced_at", "stale", "syncing", "data_version", "skipped"})
+        self.assertEqual(set(r.json()), {"last_synced_at", "last_full_synced_at", "stale", "syncing", "data_version", "skipped"})
         self.assertFalse(SyncJob.objects.exists())  # checking the status doesn't ask for a sync
 
     def test_categories(self):

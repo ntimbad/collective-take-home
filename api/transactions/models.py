@@ -49,7 +49,8 @@ class SyncState(models.Model):
     """Singleton (pk=1): when the cache last matched the vendor, and whether the last attempt worked."""
 
     id = models.IntegerField(primary_key=True, default=1)
-    last_synced_at = models.DateTimeField(null=True)
+    last_synced_at = models.DateTimeField(null=True)  # any good sync, recent or full
+    last_full_synced_at = models.DateTimeField(null=True)  # the last good full crawl
     last_attempt_ok = models.BooleanField(default=True)
     data_version = models.BigIntegerField(default=0)  # goes up when a sync changes any row
     skipped = models.IntegerField(default=0)  # malformed rows in the last good sync

@@ -152,7 +152,9 @@ class QueueTests(TestCase):
 class StatusTests(TestCase):
     def test_never_synced_is_stale(self):
         self.assertEqual(
-            jobs.status(), {"last_synced_at": None, "stale": True, "syncing": False, "data_version": 0, "skipped": 0}
+            jobs.status(),
+            {"last_synced_at": None, "last_full_synced_at": None, "stale": True, "syncing": False,
+             "data_version": 0, "skipped": 0},
         )
 
     def test_old_copy_alone_is_not_stale(self):
