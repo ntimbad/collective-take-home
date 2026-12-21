@@ -6,11 +6,11 @@ A Django and Postgres API with a React app, all started by `docker compose up --
 
 | # | Feature | What the member gets |
 |---|---|---|
-| 0 | **Sync** | A copy of Ledgerly's data in Postgres, so filters and totals are fast and the app still works when Ledgerly is down (stale banner, "last synced"). |
+| 0 | **Sync** | A copy of Ledgerly's data in Postgres, so filters and totals are fast and the app still works when Ledgerly is down (stale banner, "last synced"). A background worker keeps it up to date, so pages never wait for Ledgerly. |
 | 1 | **Transactions** | Filter by category (including Uncategorized), date range and status. Filters live in the URL. Paging uses a stable keyset cursor. |
 | 2 | **Monthly summary** | Spend, income, net and spend by category. Each bar links to the matching transactions. It opens on the latest month with data. |
 | 3 | **Recategorize** | An inline dropdown with explicit Update and Cancel. Saved to Ledgerly first, then the local row is updated from Ledgerly's reply. |
-| 4 | **To categorize** | Every uncategorized row in one list, each with a suggested category and the reason. See below. |
+| 4 | **To categorize** | Every uncategorized row, 50 at a time, each with a suggested category and the reason. See below. |
 
 **Data and sync**
 - **Ledgerly is the source of truth.** Our table is a cache that can be rebuilt. Writes go to Ledgerly first, and we only store what it confirms.
@@ -18,6 +18,7 @@ A Django and Postgres API with a React app, all started by `docker compose up --
 - **A worker runs the syncs, not page loads.** Jobs live in a Postgres table, so there's no new infrastructure. With 10,000 transactions, a page load that finds an old copy went from 401 ms to 13 ms (trade-off #1).
 - **Deletes are confirmed one at a time** with `GET /v1/transactions/{id}`, because the offset cursor can skip rows (trade-off #2).
 - **Sync can't undo a recategorize.** It skips rows we wrote locally after the crawl started. Both times come from Postgres, because the web server and the worker each have their own clock.
+- **A malformed row from Ledgerly is skipped, not fatal.** The rest still sync, our last good copy stays, and the member is told (trade-off #13).
 - **Integer cents and the member's local date** everywhere, with no float and no timezone conversion.
 
 **Money rules**
@@ -31,11 +32,29 @@ A Django and Postgres API with a React app, all started by `docker compose up --
 - **A recategorized row stays put** until the next load, even if it no longer matches the filter, so it doesn't vanish mid-click.
 - **Every page has loading, empty, error and stale states**, and debits and credits differ by sign as well as color.
 
+## Day two: making it hold up as data grows
+
+The first version worked, but it was built for 5 rows and one member. On day two I followed the hint to treat it as a real system, and rebuilt the parts that break as data grows. I measured each change with real numbers, and I built the next most important ones instead of only writing them down.
+
+| Change | Why | Evidence |
+|---|---|---|
+| **Sync moved to a background worker** (trade-off #1) | A page load used to wait for a full crawl of Ledgerly | Page load with 10,000 transactions: 401 ms → 13 ms |
+| **The job queue is a Postgres table** | No new infrastructure. Two unique indexes allow one waiting and one running job. | 8 workers raced for the same job 20 times: exactly one won each time |
+| **Leases, and saving the rows with the job result** | A dead worker is replaced. A stalled one can't save old data when it wakes. | Killed the worker mid-crawl: the retry succeeded, no rows lost |
+| **Retries** | A page is retried 3 times. A failed sync is retried after 30 s, doubling to 10 minutes. | Stopped Ledgerly, then started it: the app recovered without a click |
+| **One clock for "who saved last"** (AI-wrong #8) | The worker and the web server have separate clocks | A test with the web server's clock 5 minutes off failed before the fix |
+| **Malformed rows skipped** (trade-off #13) | One bad row used to stop every sync | A transaction dated `2026-13-45`: the sync succeeded and the page said so |
+| **The list cursor uses the index** (trade-off #11) | A deep page read from the newest row down | 1M rows: 133 ms → 0.085 ms |
+| **An index for the category filter** | Filtering by category read and sorted every match | 1M rows, `travel`: 22.9 ms → 0.2 ms. Uncategorized didn't improve (AI-wrong #10) |
+| **"To categorize" is paged** | It returned every row, and loaded the whole history to suggest categories | 50 rows a page. History is counted in Postgres, so it's one row per merchant and category |
+
+What didn't change: every sync still makes about N/100 vendor requests. The worker makes pages fast and syncs reliable, but only a change feed from Ledgerly makes the crawl cheap.
+
 ## My idea (#4): a "To categorize" list with category suggestions
 
 **The problem:** self-employed members have to categorize their own spending, and it usually waits until tax time. Every uncategorized row makes the monthly summary less true and tax prep harder.
 
-**What I built:** a "To categorize" page listing every transaction with no category. The nav shows how many are waiting. Each one shows a suggested category and the reason for it, with Accept or a dropdown to pick something else. The summary shows a badge ("1 uncategorized, $312.75 not in a category") that links to it.
+**What I built:** a "To categorize" page listing every transaction with no category, 50 at a time. The nav shows how many are waiting. Each one shows a suggested category and the reason for it, with Accept or a dropdown to pick something else. The summary shows a badge ("1 uncategorized, $312.75 not in a category") that links to it.
 
 Suggestions come from three tiers, and the first one with an answer wins:
 1. **The member's own history** for that merchant ("You categorized Figma as software 2 times").
@@ -108,14 +127,34 @@ That's correct immediately, and it usually costs nothing extra, because normally
 
 **Result:** the hybrid crawl is now described as a cost trade-off for established accounts, not a correctness fix. New members and new accounts get full crawls, and only a vendor change feed or webhooks closes the gap (trade-off #1).
 
+### 8. Moving sync to a worker quietly added a second clock
+**What the AI did:** sync skips rows the member saved after the crawl started. It compares the time the crawl started with the time each row was saved. Once sync moved to a worker, those two times came from two different processes. The AI noted this as a "known limit" and moved on.
+
+**What I did:** I asked whether that check still protects a category saved during a sync. Walking through it showed that if the web server's clock ran behind the worker's, a fresh change would look older than the crawl and be overwritten. I asked for both sides to use one clock.
+
+**Result:** both times now come from Postgres (`clock_timestamp()`, not `NOW()`, which is when the transaction started). A test with the web server's clock 5 minutes slow or fast failed on the old code and passes now.
+
+### 9. The first "stale" rule would have cried wolf every morning
+**What the AI did:** its design said to show the stale banner if nothing had synced for 5 minutes.
+
+**What happened:** the AI caught this itself while writing the plan. After a quiet night, every first visit would have said "Ledgerly isn't responding" when nothing was wrong. The banner now means something failed: the last sync failed, or a job has waited over 60 s with no worker picking it up.
+
+### 10. Not every index helps, so measure
+**What the AI did:** it proposed a `(category, posted_on, id)` index for the category filter, including Uncategorized.
+
+**What the measurement showed:** on 1M rows, `travel` went from 22.9 ms to 0.2 ms. Uncategorized didn't improve (1.6 ms to 1.8 ms), because Postgres can't use a `category IS NULL` condition to read the index in date order. That's fine while the "To categorize" list is short, which is its goal. A small index covering only uncategorized rows would fix it if it ever grows.
+
+### 11. A second AI review caught what the first pass missed
+An independent AI reviewer read the finished background sync. It found that if Ledgerly was down when a page loaded, the banner didn't appear until the next page, because the page only checked for new data, not for failure. The fix makes the banner follow the latest status. It also found that clicking Refresh during an outage pushed the automatic retry further away, up to 10 minutes. The lesson is the same as #4: the first pass passing its own tests isn't proof.
+
 ## What I'd do with another day
 
 In priority order:
 
 1. **Multiple members and auth.** Per-member vendor credentials, sync scoped to each member, and strict data isolation (trade-off #7). This is the biggest gap for a real product.
-2. **Cut the crawling.** The worker is built, but every sync is still a full crawl. Add per-member scheduling and a shared rate limit against Ledgerly. For established accounts, crawl the first pages often and run a full crawl nightly; new members and new accounts get full crawls, because their history arrives in any date order. Ask Ledgerly for webhooks and a change feed (trade-off #1).
+2. **Cut the crawling.** The worker is built (day two), but every sync is still a full crawl. Add per-member scheduling and a shared rate limit against Ledgerly. For established accounts, crawl the first pages often and run a full crawl nightly; new members and new accounts get full crawls, because their history arrives in any date order. Ask Ledgerly for webhooks and a change feed (trade-off #1).
 3. **Keep the member's category when a row posts.** If a row goes from pending to posted and loses a category we set, write it back. If the bank posts under a new `id`, match on merchant, amount and date to carry the category over (trade-off #9).
-4. **Measure the suggestions.** Log Accept and override for each tier, so we can track the metrics above. Add bulk accept ("Accept all 12 Figma suggestions") and undo.
+4. **Measure and store the suggestions.** Compute suggestions when a row arrives, and store them, instead of while the page loads (trade-off #12). Log Accept and override for each tier, so we can track the metrics above. Add bulk accept ("Accept all 12 Figma suggestions") and undo.
 5. **UI tests.** The backend is well tested, but the frontend has none. Add a few end-to-end tests: filter, recategorize, see the summary change, clear "To categorize".
 6. **Build on clean categories.** Business vs. personal tagging, a quarterly estimated-tax set-aside, and a CSV export for an accountant.
 
@@ -229,3 +268,18 @@ On a 1M-row copy, one deep page took 133 ms and discarded 793,000 rows. Adding `
 With `SUGGEST_LLM_ENABLED=true`, `GET /api/review` asks the LLM for each row that the cheaper tiers couldn't suggest for, one after another, each with a 10s timeout. A page of 50 could take minutes to load. It's off by default, so the demo never hits it.
 
 The fix is to compute suggestions in a background job when a row arrives, store them per transaction, and have the page read the stored ones.
+
+### 13. A malformed row: skip it, or fail the sync?
+Before day two, one bad row from Ledgerly (a missing field, an impossible date) stopped every sync until Ledgerly fixed it. Now it's skipped and the rest sync. Three rules make that safe:
+- **We never delete because of a bad row.** It was in the crawl, so it isn't missing, and our last good copy stays. Otherwise skipping would look like a deletion.
+- **Skipping isn't silent.** The page says "1 transaction from Ledgerly couldn't be read, so these numbers may be incomplete". Totals that quietly leave out money would mislead.
+- **If over half the rows are bad, the sync fails** and saves nothing. That isn't a stray row: Ledgerly probably changed its format, and the member should see "out of date", not a half-empty month. "Half" is a judgment call.
+
+The job records which rows were skipped and which field was wrong, but never the value, because it ends up in logs.
+
+### 14. The job queue lives in Postgres
+**Why not Celery and Redis:** two more services to run, for one kind of job. Postgres already gives us what we need: unique indexes to stop duplicates, `SKIP LOCKED` so workers don't collide, and transactions so a job's result and its rows commit together.
+
+**When I'd switch:** many kinds of jobs, or more jobs than Postgres can comfortably hand out. With many members, each member would get their own queue: `member_id` would go into both unique indexes.
+
+**Its own limits:** the worker checks for jobs once a second instead of being notified. Job times like leases still use each worker's own clock, so workers more than a minute apart could take over each other's live jobs. No old data would be saved, but syncs could keep failing.

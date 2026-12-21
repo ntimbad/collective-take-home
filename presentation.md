@@ -4,6 +4,7 @@ A money app for self-employed members, on top of Ledgerly, a third-party bank-da
 
 - **Four features:** transactions, monthly summary, recategorize, and my idea, "To categorize".
 - **Underneath them all:** a sync that keeps a correct copy of Ledgerly's data.
+- **Day two:** rebuilt the backend to hold up as data grows, and measured it.
 
 ---
 
@@ -69,6 +70,25 @@ When it runs: on startup, on Refresh, and when a read finds the copy over 60s ol
 
 ---
 
+## Day two: holding up as data grows
+
+The first version was built for 5 rows. Day two rebuilt the parts that break at scale, with numbers.
+
+| Change | Measured |
+|---|---|
+| Sync in a **background worker**, jobs in Postgres | Page load, 10,000 rows: **401 ms → 13 ms** |
+| **Leases**, rows saved with the job result | Killed the worker mid-crawl: retried, nothing lost |
+| **Retries** with growing waits | Ledgerly down, then up: recovered with no click |
+| **One clock** (Postgres) for "who saved last" | Web server clock 5 min off: lost a category before, safe now |
+| **Malformed rows** skipped, member told | A row dated `2026-13-45`: sync succeeded, banner shown |
+| List cursor uses the index | 1M rows, deep page: **133 ms → 0.085 ms** |
+| `(category, posted_on, id)` index | 1M rows, `travel`: **22.9 ms → 0.2 ms**. Uncategorized: no change |
+| "To categorize" **paged** | 50 a page. History counted in Postgres |
+
+**Still true:** every sync makes about N/100 vendor requests. The worker makes pages fast, not the crawl cheap.
+
+---
+
 ## 1. Transactions page
 
 Filter by category (including Uncategorized), date range and status. Page through any number of rows.
@@ -128,7 +148,7 @@ Pick a category on any row, then Update. Saved to Ledgerly, shown everywhere.
 
 **The problem:** self-employed members categorize their own spending, and it waits until tax time. Every uncategorized row makes the summary less true and tax prep harder.
 
-**What I built:** one list of everything with no category, a count in the nav, and a suggestion with its reason on every row. Accept in one click, or pick something else.
+**What I built:** one list of everything with no category, 50 at a time, a count in the nav, and a suggestion with its reason on every row. Accept in one click, or pick something else.
 
 Suggestions, first tier with an answer wins:
 1. **Your own history** for that merchant: "You categorized Figma as software 2 times".
@@ -166,6 +186,9 @@ AI wrote most of the first plans and code quickly. The interesting part is where
 | 4 | Mocked tests hid whether a real 404 means "not found" | Added tests against real HTTP |
 | 6 | Sync could undo a recategorize, and its first fix ("newer wins") never healed | Targeted the race exactly |
 | 7 | Hybrid crawl assumed new rows land in recent pages | Onboarding brings old-dated rows. Hybrid is now a cost trade-off, not a fix. |
+| 8 | Moving sync to a worker added a second clock, and the AI filed it as a "known limit" | Asked if a category saved mid-sync was still safe. Now one clock (Postgres), with a test. |
+| 10 | Proposed an index for the category filter, including Uncategorized | Measured: 100× faster for `travel`, no change for Uncategorized |
+| 11 | Background sync passed its own tests | A second AI review found the banner missing during an outage. Fixed with tests. |
 
 Full detail in `NOTES.md`.
 
@@ -173,10 +196,10 @@ Full detail in `NOTES.md`.
 
 ## What I'd do with another day
 
-1. **Multiple members and auth.** Per-member credentials and strict data isolation. The biggest gap for a real product.
+1. **Multiple members and auth.** Per-member credentials and strict data isolation. The biggest gap for a real product. The job queue would get one queue per member.
 2. **Cut the crawling.** Per-member scheduling and a shared rate limit. Full crawls for new accounts, recent pages plus a nightly full crawl for established ones. Push the vendor for a change feed.
 3. **Keep the member's category when a row posts.**
-4. **Measure suggestions** per tier. Add bulk accept and undo.
+4. **Store suggestions** when a row arrives, not while the page loads. Measure them per tier. Add bulk accept and undo.
 5. **UI tests.** The backend has 135; the frontend has none.
 6. **Build on clean categories:** business vs. personal, a quarterly tax set-aside, CSV export for an accountant.
 
@@ -196,3 +219,6 @@ Before starting: `just reset && just up` for a clean stack with the 5 seed rows.
    - Try an Update: "Update failed", and the category doesn't change.
    - `docker compose start vendor` afterwards.
 7. **Optional, for paging:** `just seed 120`, then `just pages`. The October totals change after seeding, so show step 2 first.
+8. **Optional, the worker:** `docker compose logs -f worker` in a second terminal, then click Refresh and watch the job run.
+   - A malformed row: `curl -X POST localhost:8080/v1/transactions -d '{"account_id":"a","posted_on":"2026-13-45","amount_cents":1200,"direction":"debit","merchant":"Uber"}'`, then Refresh. The sync succeeds and the banner says 1 transaction couldn't be read. Delete it with `curl -X DELETE localhost:8080/v1/transactions/<id>` and Refresh again.
+   - A crash: `docker compose kill worker` while a sync runs, then `docker compose start worker`. The job fails within 60 s and a retry succeeds.
