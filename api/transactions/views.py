@@ -99,19 +99,29 @@ def transaction_detail_view(request, txn_id):
     return Response(queries.serialize(txn))
 
 
+def inbox_size() -> dict:
+    agg = Transaction.objects.filter(category__isnull=True).aggregate(count=Count("id"), total=Sum("amount_cents"))
+    return {"count": agg["count"], "total_cents": agg["total"] or 0}
+
+
 @api_view(["GET"])
 def review_view(request):
-    """Everything with no category, each with a suggestion the member can accept."""
+    """One page of transactions with no category, each with a suggestion the member can accept.
+    `count` and `total_cents` cover all of them, not just this page."""
     status = jobs.request_sync_if_old()
     if status["last_synced_at"] is None:
         return error_response(*NEVER_SYNCED)
-    rows = list(Transaction.objects.filter(category__isnull=True).order_by("-posted_on", "-id"))
+    paging = {k: request.query_params.get(k) for k in ("limit", "cursor")}
+    try:
+        rows, next_cursor = queries.page({"category": queries.UNCATEGORIZED, **paging})
+    except queries.BadRequest as e:
+        return error_response(400, "bad_request", str(e))
     history = suggest.build_history()
     return Response(
         {
             "results": [{**queries.serialize(t), "suggestion": suggest.suggest(t, history)} for t in rows],
-            "count": len(rows),
-            "total_cents": sum(t.amount_cents for t in rows),
+            "next_cursor": next_cursor,
+            **inbox_size(),
             **status,
         }
     )
@@ -120,5 +130,4 @@ def review_view(request):
 @api_view(["GET"])
 def review_count_view(request):
     """Just the inbox size, for the nav badge. No suggestions, so it stays cheap on every page load."""
-    agg = Transaction.objects.filter(category__isnull=True).aggregate(count=Count("id"), total=Sum("amount_cents"))
-    return Response({"count": agg["count"], "total_cents": agg["total"] or 0})
+    return Response(inbox_size())

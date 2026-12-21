@@ -10,6 +10,7 @@ import re
 from collections import defaultdict
 
 from django.conf import settings
+from django.db.models import Count, Max
 
 from ..models import Transaction
 from .rules import MERCHANT_RULES
@@ -26,13 +27,18 @@ def normalize(merchant: str) -> str:
 
 def build_history() -> dict:
     """normalized merchant -> {category: (count, latest updated_at)}, from categorized rows.
-    Built once per request, then reused for every row."""
+    Built once per request, then reused for every row. Postgres does the counting, so we load one row per
+    merchant and category, not one per transaction."""
     history = defaultdict(dict)
-    for merchant, category, updated_at in Transaction.objects.filter(category__isnull=False).values_list(
-        "merchant", "category", "updated_at"
-    ):
-        count, latest = history[normalize(merchant)].get(category, (0, ""))
-        history[normalize(merchant)][category] = (count + 1, max(latest, updated_at))
+    groups = (
+        Transaction.objects.filter(category__isnull=False)
+        .values_list("merchant", "category")
+        .annotate(n=Count("id"), last=Max("updated_at"))
+    )
+    for merchant, category, n, last in groups:
+        options = history[normalize(merchant)]  # "Figma" and "Figma, Inc." share one entry
+        count, latest = options.get(category, (0, ""))
+        options[category] = (count + n, max(latest, last))
     return history
 
 

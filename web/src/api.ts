@@ -120,14 +120,16 @@ export function recategorize(id: string, category: string | null) {
 
 export type Suggestion = { category: string; source: "history" | "rule" | "llm"; reason: string };
 export type ReviewRow = Transaction & { suggestion: Suggestion | null };
+/** One page of rows. `count` and `total_cents` cover every uncategorized row, not just these. */
 export type Review = SyncStatus & {
   results: ReviewRow[];
+  next_cursor: string | null;
   count: number;
   total_cents: number;
 };
 
-export function getReview() {
-  return request<Review>("/api/review");
+export function getReview(cursor?: string | null) {
+  return request<Review>(cursor ? `/api/review?cursor=${encodeURIComponent(cursor)}` : "/api/review");
 }
 
 export function getReviewCount() {

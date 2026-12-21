@@ -226,6 +226,6 @@ I'd ask the vendor which date it is, what it holds for pending rows, and whether
 On a 1M-row copy, one deep page took 133 ms and discarded 793,000 rows. Adding `posted_on <= p` lets the scan start at the cursor's day: 0.085 ms, discarding 200 rows. The first page is fast either way, so it never shows with demo data. A test now checks the query plan, because the results are the same with or without the fix.
 
 ### 12. LLM suggestions run inside the request, one row at a time
-With `SUGGEST_LLM_ENABLED=true`, `GET /api/review` asks the LLM for each row that the cheaper tiers couldn't suggest for, one after another, each with a 10s timeout. A long list could take minutes to load. It's off by default, so the demo never hits it.
+With `SUGGEST_LLM_ENABLED=true`, `GET /api/review` asks the LLM for each row that the cheaper tiers couldn't suggest for, one after another, each with a 10s timeout. A page of 50 could take minutes to load. It's off by default, so the demo never hits it.
 
 The fix is to compute suggestions in a background job when a row arrives, store them per transaction, and have the page read the stored ones.

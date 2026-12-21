@@ -36,7 +36,7 @@ A member clears their uncategorized transactions in a few clicks. One page, "To 
 | The LLM tier by default | On, or off | **Off** | It needs an API key and sends data to a third party. Turning it on is a deliberate choice (`SUGGEST_LLM_ENABLED=true`). |
 
 ## Design
-**`GET /api/review`:** every row with a `null` category, newest first, each with a `suggestion` (or `null`). It also returns `count` and `total_cents` (the sum of `amount_cents`). There's no paging, because the list is meant to stay short. Merchant history is built once per request, not per row.
+**`GET /api/review?limit=&cursor=`:** one page of rows with a `null` category, newest first, each with a `suggestion` (or `null`). It pages like `GET /api/transactions`: default 50, max 100, with a `next_cursor`. `count` and `total_cents` (the sum of `amount_cents`) cover every uncategorized row, not just the page. Merchant history is built once per request, and Postgres does the counting, so we load one row per merchant and category instead of one per transaction.
 
 **`GET /api/review/count`** returns just `{count, total_cents}` for the nav and summary badges. It skips suggestions and sync, so loading it on every page stays cheap and never calls the LLM.
 
@@ -61,6 +61,7 @@ Merchant normalization: lowercase, strip punctuation and trailing legal suffixes
 - The header shows a count pill and "N transactions to review · $X not in a category".
 - Each row shows an unread dot, the merchant in bold, the date and description, the amount, and the suggestion's reason.
 - **Accept** saves the suggestion in one click. A select with Update and Cancel picks something else. Both use the recategorize editor.
+- **Load more** fetches the next page. Clearing every row on a page fetches the next one without a click.
 - A row leaves the list once Ledgerly confirms. If the save fails, it stays with the "Update failed" message.
 - Loading, error-with-retry, stale and "All sorted" states.
 - The summary shows "N uncategorized, $X not in a category. Categorize them →", linking here. Its Uncategorized bar links here too.
@@ -74,18 +75,21 @@ Merchant normalization: lowercase, strip punctuation and trailing legal suffixes
 ## Edge cases
 | Case | Handling |
 |---|---|
+| Rows are categorized before Load more is clicked | The cursor is a place in the order, not a count, so no row is skipped. |
+| Every loaded row is cleared but more remain | The next page loads. "All sorted" only shows when nothing is left. |
 | No tier has an answer | The row still appears, with `suggestion: null`. |
 | History tie | The most recently categorized option wins. |
 | LLM returns an invalid category or times out | No suggestion. |
 | LLM flag is off | The client is never called. |
 
 ## Known limits
-- **With the LLM on, suggestions run inside the request, one row at a time**, each with a 10s timeout. A long list could take minutes. The fix is computing suggestions in a background job and storing them per transaction.
+- **With the LLM on, suggestions run inside the request, one row at a time**, each with a 10s timeout. A page of 50 could take minutes. The fix is computing suggestions in a background job and storing them per transaction.
 
 ## Done when
 - `normalize("  Blue Bottle Coffee, Inc. ")` equals `normalize("BLUE BOTTLE COFFEE")`.
 - With the seed data, `GET /api/review` includes `txn_000004` with `{category: "travel", source: "rule"}`. Accepting it removes it from the list, and the October summary then shows travel 31275 and uncategorized 0.
 - After categorizing one Figma row, a new uncategorized Figma row (created with a vendor `POST`, then a sync) gets `source: "history"` with a reason that mentions the count.
+- With 7 uncategorized rows, `?limit=3` returns pages of 3, 3 and 1 with no overlap, each with `count: 7`. `?limit=0` and `?cursor=!!` return 400.
 - Fake LLM tests: an invalid category returns `None`, a valid one returns `source: "llm"`, and with the flag off the client is never called.
 
 Run: `docker compose exec api python manage.py test transactions.tests.test_suggest`

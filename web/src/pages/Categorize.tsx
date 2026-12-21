@@ -6,17 +6,26 @@ import { StaleBanner } from "../refresh";
 type State =
   | { kind: "loading" }
   | { kind: "error"; message: string }
-  | { kind: "ready"; rows: ReviewRow[] };
+  | { kind: "ready"; rows: ReviewRow[]; nextCursor: string | null; count: number; total: number };
 
 export function Categorize() {
   const [categories, setCategories] = useState<string[]>([]);
   const [state, setState] = useState<State>({ kind: "loading" });
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
 
-  // A row leaves the list once Ledgerly confirms it has a category.
-  const replaceRow = (row: Transaction) =>
-    setState((s) =>
-      s.kind !== "ready" ? s : { ...s, rows: s.rows.map((r) => (r.id === row.id ? { ...r, ...row } : r)) },
-    );
+  // A row leaves the list once Ledgerly confirms it has a category. The totals cover rows we haven't loaded, so
+  // take this one off them instead of adding up what's on screen.
+  const removeRow = (row: Transaction) =>
+    setState((s) => {
+      if (s.kind !== "ready" || row.category === null || !s.rows.some((r) => r.id === row.id)) return s;
+      return {
+        ...s,
+        rows: s.rows.filter((r) => r.id !== row.id),
+        count: Math.max(0, s.count - 1),
+        total: Math.max(0, s.total - row.amount_cents),
+      };
+    });
 
   useEffect(() => {
     listCategories().then(setCategories, () => setCategories([]));
@@ -25,27 +34,52 @@ export function Categorize() {
   const load = useCallback(() => {
     setState({ kind: "loading" });
     getReview().then(
-      (r) => setState({ kind: "ready", rows: r.results }),
+      (r) =>
+        setState({ kind: "ready", rows: r.results, nextCursor: r.next_cursor, count: r.count, total: r.total_cents }),
       (e: ApiError) => setState({ kind: "error", message: e.message }),
     );
   }, []);
 
   useEffect(load, [load]);
 
-  const open = state.kind === "ready" ? state.rows.filter((r) => r.category === null) : [];
-  const total = open.reduce((sum, r) => sum + r.amount_cents, 0);
+  const nextCursor = state.kind === "ready" ? state.nextCursor : null;
+  const loadMore = useCallback(async () => {
+    setLoadingMore(true);
+    setMoreError(null);
+    try {
+      const r = await getReview(nextCursor);
+      setState((s) =>
+        s.kind !== "ready" || s.nextCursor !== nextCursor // this page is already in
+          ? s
+          : { kind: "ready", rows: [...s.rows, ...r.results], nextCursor: r.next_cursor, count: r.count, total: r.total_cents },
+      );
+    } catch (e) {
+      setMoreError((e as ApiError).message);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [nextCursor]);
+
+  const rows = state.kind === "ready" ? state.rows : [];
+  const count = state.kind === "ready" ? state.count : 0;
+
+  // Cleared this page and there are more: bring in the next one without a click.
+  const pageCleared = nextCursor !== null && rows.length === 0;
+  useEffect(() => {
+    if (pageCleared) loadMore();
+  }, [pageCleared, loadMore]);
 
   return (
     <section>
       <header className="page-header">
         <h1>
           To categorize
-          {open.length > 0 && <span className="count-pill">{open.length}</span>}
+          {count > 0 && <span className="count-pill">{count}</span>}
         </h1>
-        {state.kind === "ready" && open.length > 0 && (
+        {state.kind === "ready" && count > 0 && (
           <p className="muted">
-            {open.length} {open.length === 1 ? "transaction" : "transactions"} to review ·{" "}
-            {formatMoney(total, "USD").replace(/^\+/, "")} not in a category
+            {count} {count === 1 ? "transaction" : "transactions"} to review ·{" "}
+            {formatMoney(state.total, "USD").replace(/^\+/, "")} not in a category
           </p>
         )}
       </header>
@@ -61,7 +95,7 @@ export function Categorize() {
         </div>
       )}
 
-      {state.kind === "ready" && open.length === 0 && (
+      {state.kind === "ready" && rows.length === 0 && nextCursor === null && (
         <div className="empty all-sorted">
           <p className="all-sorted-mark" aria-hidden="true">✓</p>
           <p>
@@ -70,9 +104,9 @@ export function Categorize() {
         </div>
       )}
 
-      {open.length > 0 && (
+      {rows.length > 0 && (
         <ul className="review-list">
-          {open.map((t) => (
+          {rows.map((t) => (
             <li key={t.id} className="review-item">
               <span className="unread-dot" aria-hidden="true" />
               <div className="review-main">
@@ -98,12 +132,23 @@ export function Categorize() {
                   txn={t}
                   categories={categories}
                   suggestion={t.suggestion?.category}
-                  onSaved={replaceRow}
+                  onSaved={removeRow}
                 />
               </div>
             </li>
           ))}
         </ul>
+      )}
+
+      {moreError && (
+        <p className="banner" role="alert">
+          Couldn't load more. {moreError}
+        </p>
+      )}
+      {nextCursor !== null && (
+        <button className="more" onClick={loadMore} disabled={loadingMore}>
+          {loadingMore ? "Loading…" : "Load more"}
+        </button>
       )}
     </section>
   );

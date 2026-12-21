@@ -124,6 +124,34 @@ class ReviewEndpointTests(TestCase):
         self.assertEqual(body["results"][0]["suggestion"]["source"], "rule")
         self.assertEqual((body["count"], body["total_cents"]), (1, 31275))
 
+    def test_pages_cover_every_row_once(self):
+        for i in range(6):
+            add(f"p{i}", "Shop", None, posted_on="2026-10-14")  # same day as the seed row, so ids break the tie
+        seen, cursor = [], None
+        while True:
+            body = self.client.get("/api/review", {"limit": 3, **({"cursor": cursor} if cursor else {})}).json()
+            self.assertEqual(body["count"], 7)  # the whole inbox, not this page
+            self.assertLessEqual(len(body["results"]), 3)
+            seen += [r["id"] for r in body["results"]]
+            cursor = body["next_cursor"]
+            if not cursor:
+                break
+        self.assertEqual(seen, ["txn_000004", "p5", "p4", "p3", "p2", "p1", "p0"])
+
+    def test_next_page_survives_categorizing_this_one(self):
+        """The normal way to use the page: clear these rows, then load more."""
+        for i in range(4):
+            add(f"p{i}", "Shop", None, posted_on="2026-10-01")
+        first = self.client.get("/api/review", {"limit": 2}).json()
+        Transaction.objects.filter(id__in=[r["id"] for r in first["results"]]).update(category="office")
+        second = self.client.get("/api/review", {"limit": 2, "cursor": first["next_cursor"]}).json()
+        self.assertEqual([r["id"] for r in second["results"]], ["p2", "p1"])
+        self.assertEqual(second["count"], 3)
+
+    def test_bad_paging_400(self):
+        for params in ({"limit": "0"}, {"limit": "101"}, {"cursor": "!!"}):
+            self.assertEqual(self.client.get("/api/review", params).status_code, 400, params)
+
     def test_count_endpoint(self):
         self.assertEqual(self.client.get("/api/review/count").json(), {"count": 1, "total_cents": 31275})
         Transaction.objects.filter(id="txn_000004").update(category="travel")

@@ -177,7 +177,7 @@ Full detail in `NOTES.md`.
 2. **Cut the crawling.** Per-member scheduling and a shared rate limit. Full crawls for new accounts, recent pages plus a nightly full crawl for established ones. Push the vendor for a change feed.
 3. **Keep the member's category when a row posts.**
 4. **Measure suggestions** per tier. Add bulk accept and undo.
-5. **UI tests.** The backend has 132; the frontend has none.
+5. **UI tests.** The backend has 135; the frontend has none.
 6. **Build on clean categories:** business vs. personal, a quarterly tax set-aside, CSV export for an accountant.
 
 ---
