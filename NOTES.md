@@ -15,10 +15,13 @@ A Django and Postgres API with a React app, all started by `docker compose up --
 **Data and sync**
 - **Ledgerly is the source of truth.** Our table is a cache that can be rebuilt. Writes go to Ledgerly first, and we only store what it confirms.
 - **A full crawl on every sync**, because Ledgerly has no webhooks or change feed. It doesn't scale (trade-off #1).
-- **A worker runs the syncs, not page loads.** Jobs live in a Postgres table, so there's no new infrastructure. With 10,000 transactions, a page load that finds an old copy went from 401 ms to 13 ms (trade-off #1).
+- **A worker runs the syncs, not page loads.** Jobs live in a Postgres table, so there's no new infrastructure (trade-off #14). With 10,000 transactions, a page load that finds an old copy went from 401 ms to 13 ms (trade-off #1).
+- **A dead or stalled worker is safe.** Its lease expires and another takes over, and it can't save old data when it wakes, because the rows and the job result commit together. I killed one mid-crawl: the retry succeeded and nothing was lost.
+- **Failures retry on their own.** A page is retried 3 times. A failed sync is retried after 30s, doubling to 10 minutes. With Ledgerly stopped and started again, the app recovered without a click.
 - **Deletes are confirmed one at a time** with `GET /v1/transactions/{id}`, because the offset cursor can skip rows (trade-off #2).
-- **Sync can't undo a recategorize.** It skips rows we wrote locally after the crawl started. Both times come from Postgres, because the web server and the worker each have their own clock.
+- **Sync can't undo a recategorize.** It skips rows we wrote locally after the crawl started. Both times come from Postgres, because the web server and the worker each have their own clock (AI-wrong #8).
 - **A malformed row from Ledgerly is skipped, not fatal.** The rest still sync, our last good copy stays, and the member is told (trade-off #13).
+- **Queries are measured on 1M rows.** A deep page of the list went from 133 ms to 0.085 ms (trade-off #11). An index on `(category, posted_on, id)` took the `travel` filter from 22.9 ms to 0.2 ms. Uncategorized didn't improve (AI-wrong #10).
 - **Integer cents and the member's local date** everywhere, with no float and no timezone conversion.
 
 **Money rules**
@@ -31,24 +34,6 @@ A Django and Postgres API with a React app, all started by `docker compose up --
 - **Nothing changes on screen until Ledgerly confirms.** A failed save keeps the member's choice and says so, and Update retries.
 - **A recategorized row stays put** until the next load, even if it no longer matches the filter, so it doesn't vanish mid-click.
 - **Every page has loading, empty, error and stale states**, and debits and credits differ by sign as well as color.
-
-## Day two: making it hold up as data grows
-
-The first version worked, but it was built for 5 rows and one member. On day two I followed the hint to treat it as a real system, and rebuilt the parts that break as data grows. I measured each change with real numbers, and I built the next most important ones instead of only writing them down.
-
-| Change | Why | Evidence |
-|---|---|---|
-| **Sync moved to a background worker** (trade-off #1) | A page load used to wait for a full crawl of Ledgerly | Page load with 10,000 transactions: 401 ms → 13 ms |
-| **The job queue is a Postgres table** | No new infrastructure. Two unique indexes allow one waiting and one running job. | 8 workers raced for the same job 20 times: exactly one won each time |
-| **Leases, and saving the rows with the job result** | A dead worker is replaced. A stalled one can't save old data when it wakes. | Killed the worker mid-crawl: the retry succeeded, no rows lost |
-| **Retries** | A page is retried 3 times. A failed sync is retried after 30 s, doubling to 10 minutes. | Stopped Ledgerly, then started it: the app recovered without a click |
-| **One clock for "who saved last"** (AI-wrong #8) | The worker and the web server have separate clocks | A test with the web server's clock 5 minutes off failed before the fix |
-| **Malformed rows skipped** (trade-off #13) | One bad row used to stop every sync | A transaction dated `2026-13-45`: the sync succeeded and the page said so |
-| **The list cursor uses the index** (trade-off #11) | A deep page read from the newest row down | 1M rows: 133 ms → 0.085 ms |
-| **An index for the category filter** | Filtering by category read and sorted every match | 1M rows, `travel`: 22.9 ms → 0.2 ms. Uncategorized didn't improve (AI-wrong #10) |
-| **"To categorize" is paged** | It returned every row, and loaded the whole history to suggest categories | 50 rows a page. History is counted in Postgres, so it's one row per merchant and category |
-
-What didn't change: every sync still makes about N/100 vendor requests. The worker makes pages fast and syncs reliable, but only a change feed from Ledgerly makes the crawl cheap.
 
 ## My idea (#4): a "To categorize" list with category suggestions
 
@@ -66,6 +51,8 @@ Suggestions come from three tiers, and the first one with an answer wins:
 - A credit with no category is on the list, because it might be income or a refund.
 - `other` is not on the list, because it's a deliberate choice.
 - History beats rules, because the member's own habits matter more than our guess.
+- The list is paged, 50 at a time, with the same cursor as Transactions. The count and total still cover every row.
+- History is counted in Postgres, one row per merchant and category, so suggestions stay cheap for each page.
 
 **How I'd know it worked:**
 - The share of spend, by dollars, that's categorized.
@@ -152,7 +139,7 @@ An independent AI reviewer read the finished background sync. It found that if L
 In priority order:
 
 1. **Multiple members and auth.** Per-member vendor credentials, sync scoped to each member, and strict data isolation (trade-off #7). This is the biggest gap for a real product.
-2. **Cut the crawling.** The worker is built (day two), but every sync is still a full crawl. Add per-member scheduling and a shared rate limit against Ledgerly. For established accounts, crawl the first pages often and run a full crawl nightly; new members and new accounts get full crawls, because their history arrives in any date order. Ask Ledgerly for webhooks and a change feed (trade-off #1).
+2. **Cut the crawling.** The worker is built, but every sync is still a full crawl. Add per-member scheduling and a shared rate limit against Ledgerly. For established accounts, crawl the first pages often and run a full crawl nightly; new members and new accounts get full crawls, because their history arrives in any date order. Ask Ledgerly for webhooks and a change feed (trade-off #1).
 3. **Keep the member's category when a row posts.** If a row goes from pending to posted and loses a category we set, write it back. If the bank posts under a new `id`, match on merchant, amount and date to carry the category over (trade-off #9).
 4. **Measure and store the suggestions.** Compute suggestions when a row arrives, and store them, instead of while the page loads (trade-off #12). Log Accept and override for each tier, so we can track the metrics above. Add bulk accept ("Accept all 12 Figma suggestions") and undo.
 5. **UI tests.** The backend is well tested, but the frontend has none. Add a few end-to-end tests: filter, recategorize, see the summary change, clear "To categorize".
@@ -270,7 +257,7 @@ With `SUGGEST_LLM_ENABLED=true`, `GET /api/review` asks the LLM for each row tha
 The fix is to compute suggestions in a background job when a row arrives, store them per transaction, and have the page read the stored ones.
 
 ### 13. A malformed row: skip it, or fail the sync?
-Before day two, one bad row from Ledgerly (a missing field, an impossible date) stopped every sync until Ledgerly fixed it. Now it's skipped and the rest sync. Three rules make that safe:
+At first, one bad row from Ledgerly (a missing field, an impossible date) stopped every sync until Ledgerly fixed it. Now it's skipped and the rest sync. Three rules make that safe:
 - **We never delete because of a bad row.** It was in the crawl, so it isn't missing, and our last good copy stays. Otherwise skipping would look like a deletion.
 - **Skipping isn't silent.** The page says "1 transaction from Ledgerly couldn't be read, so these numbers may be incomplete". Totals that quietly leave out money would mislead.
 - **If over half the rows are bad, the sync fails** and saves nothing. That isn't a stray row: Ledgerly probably changed its format, and the member should see "out of date", not a half-empty month. "Half" is a judgment call.

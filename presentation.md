@@ -4,7 +4,7 @@ A money app for self-employed members, on top of Ledgerly, a third-party bank-da
 
 - **Four features:** transactions, monthly summary, recategorize, and my idea, "To categorize".
 - **Underneath them all:** a sync that keeps a correct copy of Ledgerly's data.
-- **Day two:** rebuilt the backend to hold up as data grows, and measured it.
+- **Built to hold up as data grows:** each scaling claim below comes with a measurement.
 
 ---
 
@@ -44,7 +44,7 @@ What Ledgerly gives us, and what that forces:
 
 How one sync works:
 1. Crawl every page over one connection. Retry a failed page up to 3 times. If it still fails, change nothing.
-2. Dedupe by `id`, since the offset cursor can repeat rows.
+2. Dedupe by `id`, since the offset cursor can repeat rows. Skip malformed rows.
 3. **Confirm each missing row** with `GET /v1/transactions/{id}`: 404 deletes, 200 keeps, any error keeps.
 4. Write only rows that changed, compared field by field.
 5. Skip rows the member changed while the crawl ran.
@@ -58,34 +58,16 @@ When it runs: on startup, on Refresh, and when a read finds the copy over 60s ol
 | Callout | Why it matters |
 |---|---|
 | **A clean crawl is not proof a row was deleted** | The offset cursor can skip a row that still exists. Deleting on absence would remove a real transaction. One `GET` per missing row fixes it, and normally nothing is missing. |
-| **Sync can't undo a recategorize** | A crawl takes a snapshot, then writes. A category saved in between would be overwritten. We skip rows written after the crawl started, by Postgres's clock, because the worker and web server have their own. |
+| **Sync can't undo a recategorize** | A crawl takes a snapshot, then writes. A category saved in between would be overwritten. We skip rows written after the crawl started, by Postgres's clock, because the worker and web server have their own. A test with the web server's clock 5 minutes off lost the category before this fix. |
 | **We compare content, not `updated_at`** | "Newer wins" never heals if the vendor's clock goes backwards. A real bug we hit. |
 | **Page loads don't wait for Ledgerly** | With 10,000 transactions and an old copy: 401 ms before, 13 ms with the worker. |
 | **Two unique indexes run the queue** | At most one job waiting and one running. 100 page loads add one job, and two workers can't crawl at once. |
-| **A dead or stalled worker is safe** | Its lease expires and another worker retries. If the first one wakes up, it can't save: the rows and "job succeeded" commit together or not at all. |
-| **One bad row doesn't stop the sync** | It's skipped, the member is told, and our last good copy stays. It must never look "missing", or we'd delete it. |
+| **A dead or stalled worker is safe** | Its lease expires and another worker retries. If the first one wakes up, it can't save: the rows and "job succeeded" commit together or not at all. Killed one mid-crawl: the retry succeeded, nothing lost. |
+| **Retries with growing waits** | A failed page is retried 3 times. A failed sync is retried after 30s, doubling to 10 minutes. Stopped Ledgerly, then started it: recovered with no click. |
+| **One bad row doesn't stop the sync** | It's skipped, the member is told, and our last good copy stays. It must never look "missing", or we'd delete it. Tried with a row dated `2026-13-45`. |
 | **Vendor down: data stays, clearly marked** | Reads serve the copy with a stale banner. Never synced: "Couldn't load", not "No transactions". |
 
 **The honest limit:** every sync still costs about N/100 vendor requests. The worker makes pages fast, not the crawl cheap. That doesn't scale to millions of members. The real fix is a change feed or webhooks from the vendor.
-
----
-
-## Day two: holding up as data grows
-
-The first version was built for 5 rows. Day two rebuilt the parts that break at scale, with numbers.
-
-| Change | Measured |
-|---|---|
-| Sync in a **background worker**, jobs in Postgres | Page load, 10,000 rows: **401 ms → 13 ms** |
-| **Leases**, rows saved with the job result | Killed the worker mid-crawl: retried, nothing lost |
-| **Retries** with growing waits | Ledgerly down, then up: recovered with no click |
-| **One clock** (Postgres) for "who saved last" | Web server clock 5 min off: lost a category before, safe now |
-| **Malformed rows** skipped, member told | A row dated `2026-13-45`: sync succeeded, banner shown |
-| List cursor uses the index | 1M rows, deep page: **133 ms → 0.085 ms** |
-| `(category, posted_on, id)` index | 1M rows, `travel`: **22.9 ms → 0.2 ms**. Uncategorized: no change |
-| "To categorize" **paged** | 50 a page. History counted in Postgres |
-
-**Still true:** every sync makes about N/100 vendor requests. The worker makes pages fast, not the crawl cheap.
 
 ---
 
@@ -101,7 +83,9 @@ Filter by category (including Uncategorized), date range and status. Page throug
 | Unknown category or bad date returns **400** | A typo shouldn't look like "no results". |
 | Each row carries `signed_amount_cents` | The client never guesses the sign. Debits and credits differ by sign **and** color. |
 
-**Callout:** the cursor was correct but not index-friendly. Its `OR` condition made Postgres walk from the newest row: 133 ms for a deep page on 1M rows. Adding `posted_on <= p` brought it to 0.085 ms, and a test checks the query plan.
+**Callouts, measured on 1M rows:**
+- **The cursor was correct but not index-friendly.** Its `OR` condition made Postgres walk from the newest row: 133 ms for a deep page. Adding `posted_on <= p` brought it to 0.085 ms, and a test checks the query plan.
+- **An index on `(category, posted_on, id)`** took the `travel` filter from 22.9 ms to 0.2 ms. Uncategorized didn't improve: Postgres can't read `IS NULL` in date order from it. Fine while that list stays short.
 
 ---
 
@@ -165,6 +149,8 @@ Suggestions, first tier with an answer wins:
 | History beats rules, and the LLM is last | Your habits matter more than our guess. The LLM costs money, raises privacy questions, and can make things up. |
 | A credit with no category is on the list | It might be income or a refund. |
 | `other` is not on the list | It's a deliberate choice, unlike "nobody looked". |
+| **Paged, 50 at a time**, with the same cursor as Transactions | The count and total still cover every row. Clearing a page loads the next. |
+| History is counted in Postgres | One row per merchant and category, not one per transaction, so suggestions stay cheap per page. |
 
 **How I'd know it worked:**
 - The share of spend, in dollars, that's categorized.
