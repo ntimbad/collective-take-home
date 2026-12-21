@@ -18,7 +18,7 @@ A Django and Postgres API with a React app, all started by `docker compose up --
 - **A worker runs the syncs, not page loads.** Jobs live in a Postgres table, so there's no new infrastructure (trade-off #14). With 10,000 transactions, a page load that finds an old copy went from 401 ms to 13 ms (trade-off #1).
 - **A dead or stalled worker is safe.** Its lease expires and another takes over, and it can't save old data when it wakes, because the rows and the job result commit together. I killed one mid-crawl: the retry succeeded and nothing was lost.
 - **Failures retry on their own.** A page is retried 3 times. A failed sync is retried after 30s, doubling to 10 minutes. With Ledgerly stopped and started again, the app recovered without a click.
-- **Deletes are confirmed one at a time** with `GET /v1/transactions/{id}`, because the offset cursor can skip rows (trade-off #2).
+- **Deletes are confirmed one at a time** with `GET /v1/transactions/{id}`, because the offset cursor can skip rows (trade-off #2). A 2-day sync only checks rows from those 2 days. Older rows are never treated as missing: we just didn't look. The nightly full crawl checks everything.
 - **Sync can't undo a recategorize.** It skips rows we wrote locally after the crawl started. Both times come from Postgres, because the web server and the worker each have their own clock (AI-wrong #8).
 - **A malformed row from Ledgerly is skipped, not fatal.** The rest still sync, our last good copy stays, and the member is told (trade-off #13).
 - **Queries are measured on 1M rows.** A deep page of the list went from 133 ms to 0.085 ms (trade-off #11). An index on `(category, posted_on, id)` took the `travel` filter from 22.9 ms to 0.2 ms. Uncategorized didn't improve (AI-wrong #10).
