@@ -17,6 +17,8 @@ import urllib.error
 import urllib.request
 from datetime import date, timedelta
 
+from sync_now import sync_now
+
 # (merchant, category, description, min_cents, max_cents). Categories match api/transactions/categories.py.
 DEBITS = [
     ("Blue Bottle Coffee", "meals", "Coffee", 450, 2500),
@@ -100,10 +102,9 @@ def main() -> int:
 
     if args.api:
         try:
-            result = request("POST", f"{args.api}/api/sync")
-            print(f"Synced: {result}")
+            print(f"Synced: {sync_now(args.api)}")
         except (urllib.error.URLError, OSError) as e:
-            print(f"Sync call failed ({e}). The API resyncs on its own within 60s.", file=sys.stderr)
+            print(f"Sync call failed ({e}). The next page load asks for a sync.", file=sys.stderr)
     return 0
 
 

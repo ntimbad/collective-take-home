@@ -13,11 +13,18 @@ export type Transaction = {
   status: "pending" | "posted";
 };
 
-export type TransactionPage = {
-  results: Transaction[];
-  next_cursor: string | null;
+/** Comes with every read. `syncing`: a sync is running or about to. `data_version`: goes up when a sync changes rows. */
+export type SyncStatus = {
   last_synced_at: string | null;
   stale: boolean;
+  syncing: boolean;
+  data_version: number;
+  skipped: number; // rows Ledgerly sent that we couldn't read
+};
+
+export type TransactionPage = SyncStatus & {
+  results: Transaction[];
+  next_cursor: string | null;
 };
 
 export type Filters = { category?: string; from?: string; to?: string };
@@ -42,20 +49,30 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(res.status, err.code, err.message);
   }
   if (body && typeof body === "object" && "last_synced_at" in body) {
-    window.dispatchEvent(new CustomEvent(SYNCED, { detail: body.last_synced_at }));
+    lastStatus = body;
+    window.dispatchEvent(new CustomEvent(SYNCED, { detail: body }));
   }
   return body as T;
 }
 
-/** Fired whenever a response says when we last synced, so the Refresh button can show it. */
+/** Fired with a SyncStatus whenever a response carries one, so the top bar can show it. */
 export const SYNCED = "synced";
+let lastStatus: SyncStatus | null = null;
+export const getLastStatus = () => lastStatus;
 
-/** Full sync with Ledgerly now. 502 means Ledgerly failed and nothing changed. */
-export function syncNow() {
-  return request<{ upserted: number; deleted: number; seen: number; last_synced_at: string | null; stale: boolean }>(
-    "/api/sync",
-    { method: "POST" },
-  );
+export type SyncJob = { id: number; state: "queued" | "running" | "succeeded" | "failed"; error: string };
+
+/** Ask for a full sync with Ledgerly. A worker runs it: poll getSyncJob for the result. */
+export function startSync() {
+  return request<SyncJob>("/api/sync", { method: "POST" });
+}
+
+export function getSyncJob(id: number) {
+  return request<SyncJob>(`/api/sync/jobs/${id}`);
+}
+
+export function getSyncStatus() {
+  return request<SyncStatus>("/api/sync/status");
 }
 
 export function listTransactions(filters: Filters, cursor?: string | null) {
@@ -73,7 +90,7 @@ export function formatMoney(cents: number, currency: string) {
   return new Intl.NumberFormat("en-US", { style: "currency", currency, signDisplay: "always" }).format(cents / 100);
 }
 
-export type Summary = {
+export type Summary = SyncStatus & {
   month: string;
   spend_cents: number;
   income_cents: number;
@@ -83,8 +100,6 @@ export type Summary = {
   uncategorized_cents: number;
   unclassified_credit_cents: number;
   by_category: { category: string | null; spend_cents: number }[];
-  last_synced_at: string | null;
-  stale: boolean;
 };
 
 export function getSummary(month: string) {
@@ -105,12 +120,10 @@ export function recategorize(id: string, category: string | null) {
 
 export type Suggestion = { category: string; source: "history" | "rule" | "llm"; reason: string };
 export type ReviewRow = Transaction & { suggestion: Suggestion | null };
-export type Review = {
+export type Review = SyncStatus & {
   results: ReviewRow[];
   count: number;
   total_cents: number;
-  last_synced_at: string | null;
-  stale: boolean;
 };
 
 export function getReview() {

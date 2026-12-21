@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, Filters, Transaction, formatMoney, listCategories, listTransactions } from "../api";
 import { CategoryEditor } from "../recategorize";
+import { StaleBanner } from "../refresh";
 
 const FILTER_KEYS = ["category", "from", "to"] as const;
 
@@ -24,7 +25,7 @@ function writeFilters(f: Filters) {
 type State =
   | { kind: "loading" }
   | { kind: "error"; message: string }
-  | { kind: "ready"; rows: Transaction[]; nextCursor: string | null; stale: boolean; lastSyncedAt: string | null };
+  | { kind: "ready"; rows: Transaction[]; nextCursor: string | null };
 
 export function Transactions() {
   const [filters, setFilters] = useState<Filters>(readFilters);
@@ -44,7 +45,7 @@ export function Transactions() {
     let cancelled = false;
     setState({ kind: "loading" });
     listTransactions(filters).then(
-      (p) => !cancelled && setState({ kind: "ready", rows: p.results, nextCursor: p.next_cursor, stale: p.stale, lastSyncedAt: p.last_synced_at }),
+      (p) => !cancelled && setState({ kind: "ready", rows: p.results, nextCursor: p.next_cursor }),
       (e: ApiError) => !cancelled && setState({ kind: "error", message: e.message }),
     );
     return () => {
@@ -105,12 +106,7 @@ export function Transactions() {
         </button>
       </form>
 
-      {state.kind === "ready" && state.stale && (
-        <p className="banner" role="status">
-          Ledgerly isn't responding, so this list may be out of date.
-          {state.lastSyncedAt && ` Last synced ${new Date(state.lastSyncedAt).toLocaleString()}.`}
-        </p>
-      )}
+      {state.kind === "ready" && <StaleBanner what="this list" />}
 
       {state.kind === "loading" && <p className="muted">Loading transactions…</p>}
 

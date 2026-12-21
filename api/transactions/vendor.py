@@ -2,12 +2,16 @@
 
 import http.client
 import json
+import random
+from collections.abc import Callable
+from time import sleep
 from urllib.parse import quote, urlsplit
 
 from django.conf import settings
 
 TIMEOUT = 5
 PAGE_SIZE = 100
+PAGE_RETRIES = 3
 
 
 class VendorError(Exception):
@@ -57,17 +61,34 @@ def _request(method: str, path: str, body: dict | None = None, conn: http.client
         raise VendorError(None, "vendor_unavailable", f"Vendor sent invalid JSON: {e}") from e
 
 
-def list_all() -> list[dict]:
-    """Crawl every page over one connection. Raises VendorError if any page fails (never returns a partial list)."""
-    rows, cursor = [], None
+def _get_page(path: str, conn: http.client.HTTPConnection) -> dict:
+    """Retry a page that might work next time (no answer, 429, 5xx). The random wait stops many workers
+    from retrying in step. Only for the crawl: `get` and `update` may have a member waiting."""
+    for attempt in range(PAGE_RETRIES + 1):
+        try:
+            return _request("GET", path, conn=conn)
+        except VendorError as e:
+            temporary = e.status is None or e.status == 429 or e.status >= 500
+            if not temporary or attempt == PAGE_RETRIES:
+                raise
+            sleep(random.uniform(0, 0.5 * 2**attempt))
+
+
+def list_all(on_page: Callable[[int], None] | None = None) -> list[dict]:
+    """Crawl every page over one connection. Raises VendorError if any page fails (never returns a partial list).
+    Calls `on_page` with the number of pages fetched so far."""
+    rows, cursor, pages = [], None, 0
     conn = _connect()
     try:
         while True:
             path = f"/v1/transactions?limit={PAGE_SIZE}"
             if cursor:
                 path += f"&cursor={quote(cursor, safe='')}"
-            page = _request("GET", path, conn=conn)
+            page = _get_page(path, conn)
             rows.extend(page["data"])
+            pages += 1
+            if on_page:
+                on_page(pages)
             cursor = page.get("next_cursor")
             if not cursor:
                 return rows

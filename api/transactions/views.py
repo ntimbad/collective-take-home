@@ -2,21 +2,40 @@ from django.db.models import Count, Sum
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from . import categories, queries, recategorize, suggest, summary, sync, vendor
-from .models import Transaction
+from . import categories, jobs, queries, recategorize, suggest, summary, vendor
+from .models import SyncJob, Transaction
 
 
 def error_response(status: int, code: str, message: str) -> Response:
     return Response({"error": {"code": code, "message": message}}, status=status)
 
 
+JOB_FIELDS = [
+    "id", "state", "reason", "error", "pages", "seen", "upserted", "deleted", "skipped", "created_at", "started_at", "finished_at",
+]
+
+
+def job_response(job: SyncJob, status: int = 200) -> Response:
+    return Response({f: getattr(job, f) for f in JOB_FIELDS}, status=status)
+
+
 @api_view(["POST"])
 def sync_view(request):
-    try:
-        result = sync.sync_transactions()
-    except vendor.VendorError as e:
-        return error_response(502, e.code, e.message)
-    return Response({**result, **sync.sync_status()})
+    """Ask for a sync. The worker runs it: poll the job to see how it went."""
+    return job_response(jobs.enqueue("refresh"), status=202)
+
+
+@api_view(["GET"])
+def sync_job_view(request, job_id):
+    job = SyncJob.objects.filter(id=job_id).first()
+    if job is None:
+        return error_response(404, "not_found", f"Sync job {job_id} not found.")
+    return job_response(job)
+
+
+@api_view(["GET"])
+def sync_status_view(request):
+    return Response(jobs.status())
 
 
 @api_view(["GET"])
@@ -29,7 +48,7 @@ NEVER_SYNCED = (503, "vendor_unavailable", "Couldn't load your transactions yet.
 
 @api_view(["GET"])
 def transactions_view(request):
-    status = sync.ensure_fresh()
+    status = jobs.request_sync_if_old()
     if status["last_synced_at"] is None:
         # Never synced and the vendor is unreachable: say so, rather than showing "no transactions".
         return error_response(*NEVER_SYNCED)
@@ -48,7 +67,7 @@ def transactions_view(request):
 
 @api_view(["GET"])
 def summary_view(request):
-    status = sync.ensure_fresh()
+    status = jobs.request_sync_if_old()
     if status["last_synced_at"] is None:
         return error_response(*NEVER_SYNCED)
     try:
@@ -83,7 +102,7 @@ def transaction_detail_view(request, txn_id):
 @api_view(["GET"])
 def review_view(request):
     """Everything with no category, each with a suggestion the member can accept."""
-    status = sync.ensure_fresh()
+    status = jobs.request_sync_if_old()
     if status["last_synced_at"] is None:
         return error_response(*NEVER_SYNCED)
     rows = list(Transaction.objects.filter(category__isnull=True).order_by("-posted_on", "-id"))

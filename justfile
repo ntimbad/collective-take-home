@@ -52,7 +52,7 @@ seed count="120" *flags:
 
 # Sync Ledgerly into Postgres now
 sync:
-    curl -s -X POST {{api}}/api/sync; echo
+    python3 scripts/sync_now.py --api {{api}}
 
 # Show the API's paging: first page of `limit` rows, then the page after it
 pages limit="50":

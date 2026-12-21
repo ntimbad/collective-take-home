@@ -36,6 +36,21 @@ services:
       vendor:
         condition: service_started
 
+  # Runs the syncs, so page loads never wait for Ledgerly. Safe to scale: `docker compose up --scale worker=3`.
+  worker:
+    build: ./api
+    command: sh -c "until python manage.py migrate --check > /dev/null 2>&1; do sleep 1; done; exec python manage.py sync_worker"
+    environment:
+      VENDOR_URL: http://vendor:8080
+    volumes:
+      - ./api:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      vendor:
+        condition: service_started
+    restart: unless-stopped
+
   web:
     build: ./web
     environment:

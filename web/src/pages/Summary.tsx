@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, Summary as SummaryData, formatMoney, getReviewCount, getSummary, listSummaryMonths } from "../api";
 import { navigate } from "../nav";
+import { StaleBanner } from "../refresh";
 
 const usd = (cents: number) => formatMoney(cents, "USD").replace(/^\+/, "");
 
@@ -110,12 +111,7 @@ export function Summary() {
         </p>
       )}
 
-      {state.kind === "ready" && state.data.stale && (
-        <p className="banner" role="status">
-          Ledgerly isn't responding, so these numbers may be out of date.
-          {state.data.last_synced_at && ` Last synced ${new Date(state.data.last_synced_at).toLocaleString()}.`}
-        </p>
-      )}
+      {state.kind === "ready" && <StaleBanner what="these numbers" />}
 
       {state.kind === "loading" && <p className="muted">Loading summary…</p>}
 

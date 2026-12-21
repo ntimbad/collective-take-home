@@ -117,7 +117,46 @@ class CrawlTests(SimpleTestCase):
             "/v1/transactions?limit=100": (200, {"data": [row(1)], "next_cursor": "1"}),
             "/v1/transactions?limit=100&cursor=1": (500, b"boom"),
         }
-        with FakeVendor(routes):
+        with FakeVendor(routes), mock.patch.object(vendor, "sleep"):
             with self.assertRaises(vendor.VendorError) as ctx:
                 vendor.list_all()
         self.assertEqual(ctx.exception.status, 500)
+
+
+class RetryTests(SimpleTestCase):
+    """The crawl retries a page, so one blip doesn't waste the pages before it."""
+
+    def crawl(self, responses, **kw):
+        with mock.patch.object(vendor, "_request", side_effect=responses) as self.request, \
+                mock.patch.object(vendor, "sleep") as self.sleep:
+            return vendor.list_all(**kw)
+
+    def error(self, status):
+        return vendor.VendorError(status, "x", "x")
+
+    def test_page_retried_then_succeeds(self):
+        for status in (None, 429, 503):
+            pages = [
+                {"data": [row(1)], "next_cursor": "1"},
+                self.error(status), self.error(status),
+                {"data": [row(2)], "next_cursor": None},
+            ]
+            self.assertEqual(self.crawl(pages), [row(1), row(2)], status)
+            self.assertEqual(self.sleep.call_count, 2)
+
+    def test_page_gives_up_after_3_retries(self):
+        with self.assertRaises(vendor.VendorError):
+            self.crawl([self.error(503)] * 10)
+        self.assertEqual(self.request.call_count, 4)
+        for call, longest in zip(self.sleep.call_args_list, (0.5, 1, 2), strict=True):
+            self.assertTrue(0 <= call.args[0] <= longest)
+
+    def test_400_is_not_retried(self):
+        with self.assertRaises(vendor.VendorError):
+            self.crawl([self.error(400)] * 10)
+        self.assertEqual(self.request.call_count, 1)
+
+    def test_on_page_counts_pages(self):
+        seen = []
+        self.crawl([{"data": [], "next_cursor": c} for c in ("1", "2", None)], on_page=seen.append)
+        self.assertEqual(seen, [1, 2, 3])

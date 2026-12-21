@@ -15,8 +15,9 @@ A Django and Postgres API with a React app, all started by `docker compose up --
 **Data and sync**
 - **Ledgerly is the source of truth.** Our table is a cache that can be rebuilt. Writes go to Ledgerly first, and we only store what it confirms.
 - **A full crawl on every sync**, because Ledgerly has no webhooks or change feed. It doesn't scale (trade-off #1).
+- **A worker runs the syncs, not page loads.** Jobs live in a Postgres table, so there's no new infrastructure. With 10,000 transactions, a page load that finds an old copy went from 401 ms to 13 ms (trade-off #1).
 - **Deletes are confirmed one at a time** with `GET /v1/transactions/{id}`, because the offset cursor can skip rows (trade-off #2).
-- **Sync can't undo a recategorize.** It skips rows we wrote locally after the crawl started.
+- **Sync can't undo a recategorize.** It skips rows we wrote locally after the crawl started. Both times come from Postgres, because the web server and the worker each have their own clock.
 - **Integer cents and the member's local date** everywhere, with no float and no timezone conversion.
 
 **Money rules**
@@ -112,7 +113,7 @@ That's correct immediately, and it usually costs nothing extra, because normally
 In priority order:
 
 1. **Multiple members and auth.** Per-member vendor credentials, sync scoped to each member, and strict data isolation (trade-off #7). This is the biggest gap for a real product.
-2. **Move sync out of requests.** Background workers, per-member scheduling instead of a 60s timer, and rate limiting with backoff. For established accounts, crawl the first pages often and run a full crawl nightly; new members and new accounts get full crawls, because their history arrives in any date order. Ask Ledgerly for webhooks and a change feed (trade-off #1).
+2. **Cut the crawling.** The worker is built, but every sync is still a full crawl. Add per-member scheduling and a shared rate limit against Ledgerly. For established accounts, crawl the first pages often and run a full crawl nightly; new members and new accounts get full crawls, because their history arrives in any date order. Ask Ledgerly for webhooks and a change feed (trade-off #1).
 3. **Keep the member's category when a row posts.** If a row goes from pending to posted and loses a category we set, write it back. If the bank posts under a new `id`, match on merchant, amount and date to carry the category over (trade-off #9).
 4. **Measure the suggestions.** Log Accept and override for each tier, so we can track the metrics above. Add bulk accept ("Accept all 12 Figma suggestions") and undo.
 5. **UI tests.** The backend is well tested, but the frontend has none. Add a few end-to-end tests: filter, recategorize, see the summary change, clear "To categorize".
@@ -124,7 +125,7 @@ In priority order:
 
 ### 1. Sync does not scale (the big one)
 
-**What I built:** Postgres holds a copy of Ledgerly's data. Every sync does a full crawl: it fetches every page, upserts by `id`, and deletes rows Ledgerly no longer returns. A sync runs on startup, when the member clicks Refresh, and on read when the copy is older than 60s.
+**What I built:** Postgres holds a copy of Ledgerly's data. Every sync does a full crawl: it fetches every page, upserts by `id`, and deletes rows Ledgerly no longer returns. A worker process runs the syncs: on startup, when the member clicks Refresh, and when a read finds the copy older than 60s. The read doesn't wait.
 
 **Why it fits this exercise:** there are 5 rows and one member. The contract has no webhooks and no `updated_since` filter, and it sorts by `posted_on`, not `updated_at`. That means a full crawl is the only way to be sure we've caught every edit and deletion.
 
@@ -132,21 +133,36 @@ In priority order:
 - Each sync re-downloads a member's whole history. 10k transactions means about 100 requests, even when nothing changed.
 - 1M active members syncing once a minute is about 17k syncs/s, or roughly 1.7M vendor requests/s. The vendor would rate-limit us long before that.
 - Most syncs find no changes, so almost all of that work is wasted.
-- Syncing inside a request makes page loads slow.
 
 **What I'd do in a real product:**
 1. Ask Ledgerly for **webhooks** and an **incremental change feed** (`updated_since` or a change cursor). This is the real fix.
-2. Move sync into **background workers** (a queue), never inside a request.
-3. **Schedule per member:** sync on webhook, on activity, or nightly, not on a fixed 60s timer.
-4. Add **rate limiting and backoff** against the vendor.
-5. Until the vendor adds those, a **hybrid crawl** for established accounts: crawl the first pages often and run a full crawl nightly. It cuts vendor load, but it isn't correct on its own. The list is sorted by `posted_on`, not by when a row arrived, so anything that arrives dated in the past lands deep in the list and waits for the nightly crawl:
+2. **Schedule per member:** sync on webhook, on activity, or nightly, not on a fixed 60s timer.
+3. Add a **shared rate limit** against the vendor, across all workers.
+4. Until the vendor adds those, a **hybrid crawl** for established accounts: crawl the first pages often and run a full crawl nightly. It cuts vendor load, but it isn't correct on its own. The list is sorted by `posted_on`, not by when a row arrived, so anything that arrives dated in the past lands deep in the list and waits for the nightly crawl:
    - **Onboarding or a newly connected account**, where months of history arrive at once or in any order.
    - **Late or corrected bank rows** with an old `posted_on`.
    - **Edits and deletes on old rows.**
 
    So new members and new accounts get full crawls until several in a row find nothing new in old dates, Refresh always does a full crawl, and a nightly crawl that finds many old rows puts that member back on full crawls. Between full crawls, nothing in the contract tells us an old row arrived, so only a change feed or webhooks from the vendor closes the gap.
 
-**Already done to cut the work around the crawl:** a sync writes and locks only rows that changed, only one sync runs at a time (a Postgres advisory lock), and the crawl reuses one connection. None of this reduces vendor requests, which only the steps above can do.
+**Already built: a background worker with a job table in Postgres.** At first, the crawl ran inside the page load. Measured with 10,000 transactions, when the copy is over 60s old:
+
+| | Crawl in the page load | Worker |
+|---|---|---|
+| Page load (median) | 401 ms | 13 ms |
+| One failed vendor request | Wastes the crawl | That page is retried up to 3 times |
+| Vendor requests per sync | 101 | 101 |
+
+Ledgerly runs on the same machine here, so its replies are almost instant. If each request took 100 ms, the old page load would have taken about 10 seconds.
+
+- **One waiting job and one running job at most,** enforced by two partial unique indexes. 100 page loads add one job.
+- **If a worker dies,** its 60s lease expires and another worker retries. I killed one mid-crawl: the retry succeeded and no rows were lost.
+- **A stalled worker can't save old data.** The rows and "job succeeded" are saved in one transaction, which only commits if the worker still holds the job.
+- **A malformed row doesn't block the rest.** It's skipped, the member is told, and our last good copy of it stays. If over half the rows are malformed, the sync fails instead, because Ledgerly's format has probably changed.
+- **Why not Celery and Redis:** two more services to run for one kind of job. I'd switch if we had many kinds of jobs, or more than Postgres can comfortably hand out.
+- **The cost:** the first page after a quiet spell shows older data for a moment, then offers "New data available. Show".
+
+A sync also writes and locks only rows that changed, and the crawl reuses one connection. None of this reduces vendor requests, which only the steps above can do.
 
 **What stays the same at scale:** reads come from our database, writes go to the vendor first, the vendor is the source of truth, and the app falls back to stale data when the vendor is down.
 
@@ -182,7 +198,7 @@ Ledgerly accepts any string as a category. We define our own fixed list and vali
 The contract has no concept of a member, just one shared list. A real product needs per-member vendor credentials, sync scoped to each member, and strict data isolation in our database. That is out of scope here, and it is the first thing I'd build next.
 
 ### 8. Freshness and the user experience
-The data can be up to about 60s old, or older if the vendor is down. The UI shows "last synced" and a stale banner. Is that acceptable for a money app? For spending insights, probably yes. For anything involving balances or payments, it is not.
+The data is usually about 60s old at most. It's older on the first load after a quiet spell, until the sync finishes, or if the vendor is down. The UI shows "last synced" and a stale banner. Is that acceptable for a money app? For spending insights, probably yes. For anything involving balances or payments, it is not.
 
 ### 9. Does posting keep the member's category?
 Status belongs to the bank and category belongs to the member. Our `PUT` sends only `{"category": ...}`, so it never touches status. When the bank settles a pending charge, Ledgerly flips the same row to `posted`, and the next sync copies that, along with any amount or merchant change.

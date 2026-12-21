@@ -11,8 +11,10 @@ A money app for self-employed members, on top of Ledgerly, a third-party bank-da
 
 ```
  Browser (React)  ──►  Our API (Django)  ──►  Postgres (our copy)
+                                                ▲
+                          Worker  ──── sync ────┘
                             │
-                            └── sync ──►  Ledgerly (source of truth)
+                            └── crawl ──►  Ledgerly (source of truth)
 ```
 
 What Ledgerly gives us, and what that forces:
@@ -40,13 +42,13 @@ What Ledgerly gives us, and what that forces:
 **What is `posted_on`?** The contract only says "the member's local date". It doesn't say whether that's the purchase date or the settlement date, or what it holds while pending. It isn't when Ledgerly received the row, and there's no `created_at`. A question for the vendor.
 
 How one sync works:
-1. Crawl every page over one connection. If any page fails, change nothing.
+1. Crawl every page over one connection. Retry a failed page up to 3 times. If it still fails, change nothing.
 2. Dedupe by `id`, since the offset cursor can repeat rows.
 3. **Confirm each missing row** with `GET /v1/transactions/{id}`: 404 deletes, 200 keeps, any error keeps.
 4. Write only rows that changed, compared field by field.
 5. Skip rows the member changed while the crawl ran.
 
-When it runs: on startup, on Refresh, and on a read when the copy is over 60s old. Only one runs at a time (Postgres advisory lock).
+When it runs: on startup, on Refresh, and when a read finds the copy over 60s old. **A page load never waits for it:** it adds a job to a Postgres table, and a worker picks it up.
 
 ---
 
@@ -55,11 +57,15 @@ When it runs: on startup, on Refresh, and on a read when the copy is over 60s ol
 | Callout | Why it matters |
 |---|---|
 | **A clean crawl is not proof a row was deleted** | The offset cursor can skip a row that still exists. Deleting on absence would remove a real transaction. One `GET` per missing row fixes it, and normally nothing is missing. |
-| **Sync can't undo a recategorize** | A crawl takes a snapshot, then writes. A category saved in between would be overwritten. We skip rows written after the crawl started. |
+| **Sync can't undo a recategorize** | A crawl takes a snapshot, then writes. A category saved in between would be overwritten. We skip rows written after the crawl started, by Postgres's clock, because the worker and web server have their own. |
 | **We compare content, not `updated_at`** | "Newer wins" never heals if the vendor's clock goes backwards. A real bug we hit. |
+| **Page loads don't wait for Ledgerly** | With 10,000 transactions and an old copy: 401 ms before, 13 ms with the worker. |
+| **Two unique indexes run the queue** | At most one job waiting and one running. 100 page loads add one job, and two workers can't crawl at once. |
+| **A dead or stalled worker is safe** | Its lease expires and another worker retries. If the first one wakes up, it can't save: the rows and "job succeeded" commit together or not at all. |
+| **One bad row doesn't stop the sync** | It's skipped, the member is told, and our last good copy stays. It must never look "missing", or we'd delete it. |
 | **Vendor down: data stays, clearly marked** | Reads serve the copy with a stale banner. Never synced: "Couldn't load", not "No transactions". |
 
-**The honest limit:** every sync costs about N/100 vendor requests. That doesn't scale to millions of members. The real fix is a change feed or webhooks from the vendor.
+**The honest limit:** every sync still costs about N/100 vendor requests. The worker makes pages fast, not the crawl cheap. That doesn't scale to millions of members. The real fix is a change feed or webhooks from the vendor.
 
 ---
 
@@ -168,10 +174,10 @@ Full detail in `NOTES.md`.
 ## What I'd do with another day
 
 1. **Multiple members and auth.** Per-member credentials and strict data isolation. The biggest gap for a real product.
-2. **Sync in the background**, never inside a request. Full crawls for new accounts, recent pages plus a nightly full crawl for established ones. Push the vendor for a change feed.
+2. **Cut the crawling.** Per-member scheduling and a shared rate limit. Full crawls for new accounts, recent pages plus a nightly full crawl for established ones. Push the vendor for a change feed.
 3. **Keep the member's category when a row posts.**
 4. **Measure suggestions** per tier. Add bulk accept and undo.
-5. **UI tests.** The backend has 83; the frontend has none.
+5. **UI tests.** The backend has 132; the frontend has none.
 6. **Build on clean categories:** business vs. personal, a quarterly tax set-aside, CSV export for an accountant.
 
 ---
@@ -186,7 +192,7 @@ Before starting: `just reset && just up` for a clean stack with the 5 seed rows.
 4. **Back to Summary:** travel is $312.75, uncategorized is gone. The nav badge dropped.
 5. **Recategorize** any row to something else, and show "Updating…" then "Updated".
 6. **Failure states** (do this last, because restarting the vendor resets it to the seed data): `docker compose stop vendor`.
-   - Click Refresh: "Couldn't reach Ledgerly. Showing saved data."
+   - Click Refresh: "Couldn't get the latest from Ledgerly. Showing saved data."
    - Try an Update: "Update failed", and the category doesn't change.
    - `docker compose start vendor` afterwards.
 7. **Optional, for paging:** `just seed 120`, then `just pages`. The October totals change after seeding, so show step 2 first.

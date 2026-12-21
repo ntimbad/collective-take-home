@@ -1,12 +1,13 @@
 from datetime import timedelta
+from io import StringIO
 from unittest import mock
 
-from django.db import connection
+from django.core.management import call_command
 from django.test import TestCase
 from django.utils import timezone
 
-from transactions import sync, vendor
-from transactions.models import SyncState, Transaction
+from transactions import jobs, sync, vendor, worker
+from transactions.models import SyncJob, SyncState, Transaction
 
 
 def row(i, **kw):
@@ -27,28 +28,13 @@ def patch_get(result=None, exc=None):
     return mock.patch.object(vendor, "get", side_effect=exc, return_value=result)
 
 
-class HeldSyncLock:
-    """Holds the sync lock from a second DB connection, as a sync running in another request would."""
-
-    def __enter__(self):
-        self.other = connection.copy()
-        with self.other.cursor() as c:
-            c.execute("SELECT pg_advisory_lock(%s)", [sync.SYNC_LOCK_KEY])
-        return self
-
-    def __exit__(self, *exc):
-        with self.other.cursor() as c:
-            c.execute("SELECT pg_advisory_unlock(%s)", [sync.SYNC_LOCK_KEY])
-        self.other.close()
-
-
 class SyncTests(TestCase):
     def test_upsert_is_idempotent(self):
         with patch_list([row(1), row(2)]):
             first = sync.sync_transactions()
             second = sync.sync_transactions()
-        self.assertEqual(first, {"upserted": 2, "deleted": 0, "seen": 2})
-        self.assertEqual(second, {"upserted": 0, "deleted": 0, "seen": 2})
+        self.assertEqual(first, {"upserted": 2, "deleted": 0, "seen": 2, "skipped": 0})
+        self.assertEqual(second, {"upserted": 0, "deleted": 0, "seen": 2, "skipped": 0})
         self.assertEqual(Transaction.objects.count(), 2)
 
     def test_upsert_updates_changed_fields(self):
@@ -62,7 +48,7 @@ class SyncTests(TestCase):
         with patch_list([row(1)]):
             sync.sync_transactions()
 
-        def crawl_then_member_recategorizes():
+        def crawl_then_member_recategorizes(on_page=None):
             snapshot = [row(1, category=None)]  # crawled before the change
             sync.to_model(row(1, category="travel", updated_at="2026-12-17T10:00:00Z")).save()  # recategorize
             return snapshot
@@ -71,6 +57,29 @@ class SyncTests(TestCase):
             result = sync.sync_transactions()
         self.assertEqual(Transaction.objects.get(id="txn_000001").category, "travel")
         self.assertEqual(result["upserted"], 0)
+
+    def test_crawl_does_not_undo_change_when_clocks_disagree(self):
+        """The worker and the web server can be on different machines, so only Postgres's clock counts."""
+        real_now = timezone.now
+        for minutes in (-5, 5):  # web server's clock slow, then fast
+            Transaction.objects.all().delete()
+            with patch_list([row(1)]):
+                sync.sync_transactions()
+
+            def crawl_then_member_recategorizes(on_page=None):
+                skewed = mock.patch.object(timezone, "now", lambda: real_now() + timedelta(minutes=minutes))
+                with skewed:
+                    sync.to_model(row(1, category="travel")).save()
+                return [row(1, category=None)]
+
+            with mock.patch.object(vendor, "list_all", side_effect=crawl_then_member_recategorizes):
+                sync.sync_transactions()
+            self.assertEqual(Transaction.objects.get(id="txn_000001").category, "travel", minutes)
+
+            # The next sync isn't blocked by the stamp: Ledgerly's value applies again.
+            with patch_list([row(1, category="meals")]):
+                sync.sync_transactions()
+            self.assertEqual(Transaction.objects.get(id="txn_000001").category, "meals", minutes)
 
     def test_crawl_applies_vendor_value_even_with_older_timestamp(self):
         # Local row was written before this crawl: the vendor wins, whatever the timestamps say.
@@ -164,7 +173,6 @@ class SyncTests(TestCase):
             with self.assertRaises(vendor.VendorError):
                 sync.sync_transactions()
         self.assertEqual(Transaction.objects.count(), 2)
-        self.assertTrue(sync.sync_status()["stale"])
 
     def test_normalizes_category(self):
         with patch_list([row(1, category=""), row(2, category="   "), row(3, category=None), row(4, category=" meals ")]):
@@ -204,70 +212,78 @@ class SyncTests(TestCase):
         self.assertEqual(result["upserted"], 1)
         self.assertEqual(Transaction.objects.get(id="txn_000001").category, "travel")
 
-    def test_ensure_fresh_skips_crawl_while_another_sync_runs(self):
-        with patch_list([row(1)]):
-            sync.sync_transactions()
-        SyncState.objects.update(last_synced_at=timezone.now() - timedelta(minutes=5))  # make it stale
-        with HeldSyncLock(), patch_list([row(1), row(2)]) as m:
-            self.assertIsNone(sync.sync_transactions(wait=False))
-            status = sync.ensure_fresh()
-        m.assert_not_called()
-        self.assertEqual(Transaction.objects.count(), 1)  # served the cache
-        self.assertIsNotNone(status["last_synced_at"])
-
-    def test_queued_sync_skips_crawl_if_cache_turned_fresh(self):
-        with patch_list([row(1)]):
-            sync.sync_transactions()
-        with patch_list([row(1)]) as m:
-            self.assertIsNone(sync.sync_transactions(if_stale=True))
-        m.assert_not_called()
-
-    def test_ensure_fresh_survives_vendor_down_and_serves_cache(self):
-        with patch_list([row(1)]):
-            sync.sync_transactions()
-        SyncState.objects.update(last_synced_at=timezone.now() - timedelta(minutes=5))  # make it stale
-        with patch_list(exc=vendor.VendorError(None, "vendor_unavailable", "down")):
-            status = sync.ensure_fresh()
-        self.assertTrue(status["stale"])
-        self.assertEqual(Transaction.objects.count(), 1)
-
-    def test_ensure_fresh_skips_when_recent(self):
-        with patch_list([row(1)]):
-            sync.sync_transactions()
-        with patch_list([row(1)]) as m:
-            status = sync.ensure_fresh()
-        m.assert_not_called()
-        self.assertFalse(status["stale"])
-
 
 class EndpointTests(TestCase):
-    def test_transactions_503_when_never_synced_and_vendor_down(self):
-        with patch_list(exc=vendor.VendorError(None, "vendor_unavailable", "down")):
-            r = self.client.get("/api/transactions")
-        self.assertEqual(r.status_code, 503)
-        self.assertEqual(r.json()["error"]["code"], "vendor_unavailable")
-
-    def test_transactions_serves_stale_cache_when_vendor_down(self):
+    def make_copy_old(self):
         with patch_list([row(1)]):
             sync.sync_transactions()
         SyncState.objects.update(last_synced_at=timezone.now() - timedelta(minutes=5))
+
+    def test_reads_never_call_the_vendor(self):
+        self.make_copy_old()
+        with mock.patch.object(vendor, "_request", side_effect=AssertionError("a page load called Ledgerly")):
+            for path in ("/api/transactions", "/api/summary?month=2026-10", "/api/review"):
+                r = self.client.get(path)
+                self.assertEqual(r.status_code, 200, path)
+                self.assertTrue(r.json()["syncing"], path)
+                self.assertFalse(r.json()["stale"], path)
+                self.assertEqual(r.json()["data_version"], 1, path)
+        self.assertEqual(SyncJob.objects.count(), 1)
+
+    def test_never_synced_503_and_job_queued(self):
+        r = self.client.get("/api/transactions")
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(r.json()["error"]["code"], "vendor_unavailable")
+        self.assertEqual(SyncJob.objects.get().state, "queued")
+
+    def test_serves_stale_copy_after_a_failed_sync(self):
+        self.make_copy_old()
+        jobs.enqueue("read")
         with patch_list(exc=vendor.VendorError(None, "vendor_unavailable", "down")):
-            r = self.client.get("/api/transactions")
+            worker.run_once()
+        r = self.client.get("/api/transactions")
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.json()["stale"])
         self.assertEqual(len(r.json()["results"]), 1)
+
+    def test_post_sync_returns_202_and_job(self):
+        r = self.client.post("/api/sync")
+        self.assertEqual(r.status_code, 202)
+        self.assertEqual(r.json()["state"], "queued")
+        with patch_list([row(1)]):
+            worker.run_once()
+        job = self.client.get(f"/api/sync/jobs/{r.json()['id']}").json()
+        self.assertEqual((job["state"], job["upserted"], job["error"]), ("succeeded", 1, ""))
+
+    def test_unknown_job_404(self):
+        r = self.client.get("/api/sync/jobs/999999")
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.json()["error"]["code"], "not_found")
+
+    def test_status_endpoint(self):
+        self.make_copy_old()
+        r = self.client.get("/api/sync/status")
+        self.assertEqual(set(r.json()), {"last_synced_at", "stale", "syncing", "data_version", "skipped"})
+        self.assertFalse(SyncJob.objects.exists())  # checking the status doesn't ask for a sync
 
     def test_categories(self):
         body = self.client.get("/api/categories").json()
         self.assertIn("other", body["categories"])
         self.assertNotIn("uncategorized", body["categories"])
 
-    def test_sync_endpoint_ok_and_502(self):
+
+class StartupCommandTests(TestCase):
+    def run_command(self):
+        out, err = StringIO(), StringIO()
+        call_command("sync_transactions", stdout=out, stderr=err)
+        return out.getvalue() + err.getvalue()
+
+    def test_syncs_before_the_server_starts(self):
         with patch_list([row(1)]):
-            r = self.client.post("/api/sync")
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["upserted"], 1)
+            self.assertIn("succeeded", self.run_command())
+        self.assertEqual(Transaction.objects.count(), 1)
+
+    def test_survives_vendor_down(self):
         with patch_list(exc=vendor.VendorError(None, "vendor_unavailable", "down")):
-            r = self.client.post("/api/sync")
-        self.assertEqual(r.status_code, 502)
-        self.assertEqual(r.json()["error"]["code"], "vendor_unavailable")
+            self.assertIn("failed", self.run_command())
+        self.assertEqual(SyncJob.objects.get(state="queued").reason, "retry")

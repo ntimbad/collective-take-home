@@ -1,16 +1,16 @@
 """Mirror Ledgerly into Postgres."""
 
-from contextlib import contextmanager
-from datetime import date, timedelta
+import logging
+from datetime import date
 
-from django.db import connection, transaction
+from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 
-from . import categories, vendor
-from .models import SyncState, Transaction
+from . import categories, jobs, vendor
+from .models import SyncJob, SyncState, Transaction, db_now
 
-STALE_AFTER = timedelta(seconds=60)
-SYNC_LOCK_KEY = 7_202_612  # Postgres advisory lock id: only one sync crawls at a time
+log = logging.getLogger(__name__)
 
 FIELDS = [
     "account_id", "posted_on", "amount_cents", "direction", "currency",
@@ -18,82 +18,140 @@ FIELDS = [
 ]
 
 
+class MalformedRow(vendor.VendorError):
+    """Ledgerly sent a row that breaks its contract."""
+
+    def __init__(self, problem: str):
+        super().__init__(None, "vendor_error", f"Ledgerly sent a malformed row: {problem}")
+        self.problem = problem
+
+
+def _is_utf8(value: str) -> bool:
+    try:
+        value.encode()
+        return True
+    except UnicodeEncodeError:  # half of a surrogate pair, which JSON allows
+        return False
+
+
+def _row_id(row: dict) -> str:
+    if not isinstance(row, dict):
+        raise MalformedRow("not an object")
+    txn_id = _text(row, "id", 64)
+    if not txn_id:
+        raise MalformedRow("id is empty")
+    return txn_id
+
+
+def _text(row: dict, field: str, max_length: int | None = None) -> str:
+    value = row.get(field)
+    if not isinstance(value, str):
+        raise MalformedRow(f"{field} is {'missing' if value is None else 'not text'}")
+    if "\0" in value or not _is_utf8(value):
+        raise MalformedRow(f"{field} contains characters Postgres can't store")
+    if max_length and len(value) > max_length:
+        raise MalformedRow(f"{field} is too long")
+    return value
+
+
+def _one_of(row: dict, field: str, allowed: tuple) -> str:
+    if row.get(field) not in allowed:
+        raise MalformedRow(f"{field} is not one of {', '.join(allowed)}")
+    return row[field]
+
+
 def to_model(row: dict) -> Transaction:
+    """Check a row against the contract. Raises MalformedRow, naming the field but not its value (it goes in logs)."""
+    txn_id = _row_id(row)
+    amount = row.get("amount_cents")
+    if type(amount) is not int or not 0 <= amount < 2**63:  # `type`, because True is an int in Python
+        raise MalformedRow("amount_cents is not a positive whole number")
+    try:
+        posted_on = date.fromisoformat(_text(row, "posted_on", 10))
+    except ValueError:
+        raise MalformedRow("posted_on is not a date")
     return Transaction(
-        id=row["id"],
-        account_id=row["account_id"],
-        posted_on=date.fromisoformat(row["posted_on"]),
-        amount_cents=row["amount_cents"],
-        direction=row["direction"],
-        currency=row["currency"],
-        merchant=row["merchant"],
-        category=categories.normalize(row.get("category")),
-        description=row.get("description") or "",
-        status=row["status"],
-        updated_at=row["updated_at"],
+        id=txn_id,
+        account_id=_text(row, "account_id", 64),
+        posted_on=posted_on,
+        amount_cents=amount,
+        direction=_one_of(row, "direction", ("debit", "credit")),
+        currency=_text(row, "currency", 8),
+        merchant=_text(row, "merchant"),
+        category=None if row.get("category") is None else categories.normalize(_text(row, "category", 64)),
+        description="" if row.get("description") is None else _text(row, "description"),
+        status=_one_of(row, "status", ("pending", "posted")),
+        updated_at=_text(row, "updated_at", 40),
     )
 
 
-def confirm_missing(unique: dict, candidate_ids) -> list[str]:
+def parse(rows: list) -> tuple[dict[str, Transaction], dict[str, str]]:
+    """Split rows into good ones by id, and problems by id. Deduped, because the offset cursor can repeat rows."""
+    good, bad = {}, {}
+    for i, row in enumerate(rows):
+        try:
+            txn = to_model(row)
+            good[txn.id] = txn
+        except MalformedRow as e:
+            try:
+                bad[_row_id(row)] = e.problem
+            except MalformedRow:
+                bad[f"row {i + 1}"] = e.problem
+    return good, {k: v for k, v in bad.items() if k not in good}
+
+
+def confirm_missing(candidate_ids, on_check=lambda: None) -> tuple[list[str], list[dict]]:
     """The offset cursor can skip a row if the list shifts mid-crawl, so check each unseen row
     with the vendor before deleting it.
-    404 -> really deleted. 200 -> skipped by the crawl: keep it and refresh it in `unique`.
+    Returns the ids that are gone, and the rows that aren't.
+    404 -> really deleted. 200 -> skipped by the crawl: keep it and refresh it.
     Any other error -> unsure: keep it."""
-    gone = []
+    gone, found = [], []
     for txn_id in candidate_ids:
+        on_check()
         try:
-            unique[txn_id] = vendor.get(txn_id)
+            found.append(vendor.get(txn_id))
         except vendor.VendorError as e:
             if e.not_found:
                 gone.append(txn_id)
-    return gone
+    return gone, found
 
 
 def values(txn: Transaction) -> tuple:
     return tuple(getattr(txn, f) for f in FIELDS)
 
 
-@contextmanager
-def sync_lock(wait: bool):
-    """Postgres advisory lock held for the whole sync, across threads and processes.
-    Yields False if `wait` is False and another sync holds it."""
-    with connection.cursor() as c:
-        c.execute("SELECT pg_advisory_lock(%s)" if wait else "SELECT pg_try_advisory_lock(%s)", [SYNC_LOCK_KEY])
-        got = True if wait else c.fetchone()[0]
-    try:
-        yield got
-    finally:
-        if got:
-            with connection.cursor() as c:
-                c.execute("SELECT pg_advisory_unlock(%s)", [SYNC_LOCK_KEY])
+def describe(skipped: dict[str, str]) -> str:
+    if not skipped:
+        return ""
+    first = "; ".join(f"{txn_id}: {problem}" for txn_id, problem in list(skipped.items())[:5])
+    return f"Skipped {len(skipped)} malformed: {first}" + ("; ..." if len(skipped) > 5 else "")
 
 
-def sync_transactions(wait: bool = True, if_stale: bool = False) -> dict | None:
-    """Run one sync. Only one runs at a time: with `wait`, queue behind a running sync, otherwise return None.
-    With `if_stale`, return None if the cache turned fresh while we waited (another sync just finished)."""
-    with sync_lock(wait) as got:
-        if not got or (if_stale and is_fresh()):
-            return None
-        return _sync()
-
-
-def _sync() -> dict:
+def sync_transactions(job: SyncJob | None = None) -> dict:
     """Full crawl, confirm unseen rows, then write only what changed and delete in one DB transaction.
-    All vendor calls happen before the DB is touched, so a failed crawl changes nothing."""
-    crawl_started = timezone.now()
-    try:
-        rows = vendor.list_all()
-    except vendor.VendorError:
-        SyncState.objects.update_or_create(id=1, defaults={"last_attempt_ok": False})
-        raise
+    All vendor calls happen before the DB is touched, so a failed crawl changes nothing.
+    With a job, renew its lease as we go and mark it succeeded in the transaction that saves the rows."""
+    crawl_started = db_now()  # the same clock that stamps synced_at
+    rows = vendor.list_all(on_page=lambda pages: jobs.heartbeat(job, pages=pages) if job else None)
 
-    unique = {r["id"]: r for r in rows}  # dedupe: offset cursor can repeat rows
+    crawled, skipped = parse(rows)
+    if len(skipped) > len(rows) / 2:
+        # Not a stray row: the format changed. Fail, so the member is told we're out of date.
+        raise MalformedRow(f"{len(skipped)} of {len(rows)} rows are unreadable. {describe(skipped)}")
+
     local = {r[0]: r[1:] for r in Transaction.objects.values_list("id", *FIELDS)}
-    gone = confirm_missing(unique, [i for i in local if i not in unique])
+    # A malformed row was in the crawl, so it isn't missing: keep our last good copy.
+    missing = [i for i in local if i not in crawled and i not in skipped]
+    gone, found = confirm_missing(missing, on_check=lambda: jobs.heartbeat(job) if job else None)
+    refreshed, also_skipped = parse(found)
+    crawled |= refreshed
+    skipped |= also_skipped
+    if skipped:
+        log.warning("%s", describe(skipped))
 
     # Write only new rows and rows whose content differs from ours. Comparing every field (not just
     # `updated_at`) means a difference in either direction is applied, so a bad vendor clock can't hide one.
-    crawled = {txn_id: to_model(r) for txn_id, r in unique.items()}
     changed = {txn_id: m for txn_id, m in crawled.items() if local.get(txn_id) != values(m)}
 
     with transaction.atomic():
@@ -113,37 +171,14 @@ def _sync() -> dict:
             models, update_conflicts=True, unique_fields=["id"], update_fields=FIELDS + ["synced_at"]
         )
         deleted, _ = Transaction.objects.filter(id__in=gone).delete()
-        SyncState.objects.update_or_create(
-            id=1, defaults={"last_synced_at": timezone.now(), "last_attempt_ok": True}
+        result = {"upserted": len(models), "deleted": deleted, "seen": len(rows), "skipped": len(skipped)}
+        if job:  # before SyncState, the same lock order as jobs.fail, so the two can't deadlock
+            jobs.succeed(job, {**result, "error": describe(skipped)})
+        SyncState.objects.get_or_create(id=1)
+        SyncState.objects.filter(id=1).update(
+            last_synced_at=timezone.now(),
+            last_attempt_ok=True,
+            skipped=len(skipped),
+            data_version=F("data_version") + (1 if models or deleted else 0),
         )
-    return {"upserted": len(models), "deleted": deleted, "seen": len(rows)}
-
-
-def sync_status() -> dict:
-    state = SyncState.objects.filter(id=1).first()
-    if state is None or state.last_synced_at is None:
-        return {"last_synced_at": None, "stale": True}
-    return {"last_synced_at": state.last_synced_at, "stale": not state.last_attempt_ok}
-
-
-def is_fresh() -> bool:
-    state = SyncState.objects.filter(id=1).first()
-    return (
-        state is not None
-        and state.last_synced_at is not None
-        and state.last_attempt_ok
-        and timezone.now() - state.last_synced_at < STALE_AFTER
-    )
-
-
-def ensure_fresh() -> dict:
-    """Resync if the cache is old or never synced. Never raises: serve the cache if the vendor is down.
-    If another sync is already running, serve the cache instead of crawling twice. With no cache at all,
-    wait for that sync so the member doesn't see "couldn't load"."""
-    if not is_fresh():
-        never_synced = sync_status()["last_synced_at"] is None
-        try:
-            sync_transactions(wait=never_synced, if_stale=True)
-        except vendor.VendorError:
-            pass
-    return sync_status()
+    return result

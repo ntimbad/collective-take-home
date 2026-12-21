@@ -32,6 +32,14 @@ class RecategorizeTests(TestCase):
         self.assertEqual(t.updated_at, "2026-12-17T10:00:00Z")  # vendor's timestamp, not ours
         self.assertEqual(r.json()["category"], "travel")
 
+    def test_malformed_reply_is_502_and_keeps_our_row(self):
+        reply = vendor_row(category="travel")
+        del reply["amount_cents"]
+        with mock.patch.object(vendor, "update", return_value=reply):
+            r = self.patch({"category": "travel"})
+        self.assertEqual(r.status_code, 502)
+        self.assertIsNone(Transaction.objects.get(id="txn_000004").category)
+
     def test_null_uncategorizes(self):
         Transaction.objects.filter(id="txn_000004").update(category="meals")
         with mock.patch.object(vendor, "update", return_value=vendor_row(category=None)) as u:

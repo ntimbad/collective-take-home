@@ -4,7 +4,7 @@ import { navigate } from "./nav";
 import { Categorize } from "./pages/Categorize";
 import { Summary } from "./pages/Summary";
 import { Transactions } from "./pages/Transactions";
-import { RefreshButton } from "./refresh";
+import { NewDataLink, RefreshButton } from "./refresh";
 import "./styles.css";
 
 const ROUTES = [
@@ -35,6 +35,9 @@ export function App() {
 
   const route = ROUTES.find((r) => r.path === new URL(href).pathname) ?? ROUTES[0];
   const Page = route.page;
+  // Remount on every navigation (to re-read URL params) and after a Refresh (to refetch).
+  const pageKey = `${href}#${syncCount}`;
+  const reload = () => setSyncCount((n) => n + 1);
 
   return (
     <>
@@ -61,12 +64,14 @@ export function App() {
               </a>
             ))}
           </nav>
-          <RefreshButton onSynced={() => setSyncCount((n) => n + 1)} />
+          <div className="refresh">
+            <NewDataLink key={pageKey} onShow={reload} />
+            <RefreshButton onSynced={reload} />
+          </div>
         </div>
       </header>
       <main>
-        {/* key: remount on every navigation (to re-read URL params) and after a Refresh (to refetch) */}
-        <Page key={`${href}#${syncCount}`} />
+        <Page key={pageKey} />
       </main>
     </>
   );

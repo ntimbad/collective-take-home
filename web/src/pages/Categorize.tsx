@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, ReviewRow, Transaction, formatMoney, getReview, listCategories } from "../api";
 import { CategoryEditor } from "../recategorize";
+import { StaleBanner } from "../refresh";
 
 type State =
   | { kind: "loading" }
   | { kind: "error"; message: string }
-  | { kind: "ready"; rows: ReviewRow[]; stale: boolean; lastSyncedAt: string | null };
+  | { kind: "ready"; rows: ReviewRow[] };
 
 export function Categorize() {
   const [categories, setCategories] = useState<string[]>([]);
@@ -24,7 +25,7 @@ export function Categorize() {
   const load = useCallback(() => {
     setState({ kind: "loading" });
     getReview().then(
-      (r) => setState({ kind: "ready", rows: r.results, stale: r.stale, lastSyncedAt: r.last_synced_at }),
+      (r) => setState({ kind: "ready", rows: r.results }),
       (e: ApiError) => setState({ kind: "error", message: e.message }),
     );
   }, []);
@@ -49,12 +50,7 @@ export function Categorize() {
         )}
       </header>
 
-      {state.kind === "ready" && state.stale && (
-        <p className="banner" role="status">
-          Ledgerly isn't responding, so this list may be out of date.
-          {state.lastSyncedAt && ` Last synced ${new Date(state.lastSyncedAt).toLocaleString()}.`}
-        </p>
-      )}
+      {state.kind === "ready" && <StaleBanner what="this list" />}
 
       {state.kind === "loading" && <p className="muted">Loading…</p>}
 
